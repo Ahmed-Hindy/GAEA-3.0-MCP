@@ -291,3 +291,126 @@ def test_gaea3_build_writes_a_copy_that_points_at_the_build_folder(tmp_path: Pat
     written = json.loads(copy.read_text(encoding="utf-8"))
     assert bd.get(bd.definition(written), "Destination") == str(tmp_path / "build")
     assert copy.parent == tmp_path / "build"
+
+
+def test_gaea3_tiled_build_settings_up_to_256k(cfg, g3_cfg) -> None:
+    from gaea_mcp.core import features as ft
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.core.sandbox import today_dir
+    from gaea_mcp.core.serializer import read_terrain, write_terrain
+    from gaea_mcp.tools.settings import edit_settings
+
+    box = today_dir(cfg)
+    src = write_terrain(new_terrain(g3_cfg), box / "canyon_tiled_g3_v001.terrain", cfg=cfg)
+
+    with pytest.raises(GaeaError) as exc_info:
+        edit_settings("set_build", str(src), resolution=32768)
+    assert exc_info.value.code == "resolution_requires_tiled"
+
+    out = edit_settings(
+        "set_build", str(src), resolution=32768, tiles=4, tiled=True, hybrid_subdivision="Balanced"
+    )
+    assert "32768 px, 4 tiles of 8192" in out and "tiled (Balanced)" in out
+    v2 = box / "canyon_tiled_g3_v002.terrain"
+    doc2 = read_terrain(v2)
+    bdef = bd.definition(doc2)
+    assert bd.is_tiled(bdef)
+    assert bdef["Mode"] == {"Type": "Hybrid", "HybridSubdivision": "Balanced"}
+    assert bdef["Output"]["Type"] == "CroppedTiles"
+    assert bdef["Sizing"]["Resolution"] == 32768
+    assert bdef["Sizing"]["BucketResolution"] == 8192
+    assert bdef["Tiles"]["Resolution"] == 8192
+    assert bdef["Tiles"]["CountPerAxis"] == 4
+    assert bdef["Runtime"]["PreserveTiledCache"] is False
+
+    with pytest.raises(GaeaError) as tile_err:
+        ft.set_tiles(doc2, 1)
+    assert tile_err.value.code == "tile_too_large"
+
+    out3 = edit_settings("set_build", str(v2), resolution=4096, tiled=False)
+    assert "4096 px" in out3 and ", tiled" not in out3
+    doc3 = read_terrain(box / "canyon_tiled_g3_v003.terrain")
+    bdef3 = bd.definition(doc3)
+    assert not bd.is_tiled(bdef3)
+    assert bdef3["Mode"] == {"Type": "Standard"}
+    assert bdef3["Output"]["Type"] == "SingleImage"
+    assert bdef3["Sizing"]["BucketResolution"] == 4096
+
+
+def test_gaea3_build_copy_populates_region_scope_and_filters_artifacts(tmp_path: Path, g3_cfg) -> None:
+    from gaea_mcp.core import features as ft
+    from gaea_mcp.core.serializer import read_terrain, write_terrain
+
+    doc = new_terrain(g3_cfg)
+    ft.set_resolution(doc, 4096)
+    ft.add_region(doc, "hero_n", (0.2, 0.5, 0.9), size=2048, width=0.25, x=0.375, y=0.75)
+    src = write_terrain(doc, tmp_path / "reg.terrain", cfg=g3_cfg)
+
+    bdir = tmp_path / "build"
+    copy_path = swarm.build_copy(src, bdir, region="hero_n")
+    copied = read_terrain(copy_path)
+    bdef = bd.definition(copied)
+    assert bdef["Mode"]["Type"] == "Region"
+    assert bdef["Scope"]["Portion"]["Name"] == "hero_n"
+    assert bdef["Scope"]["Position"] == {"X": 0.375, "Y": 0.75}
+    assert bdef["Sizing"]["Resolution"] == 2048
+    assert bdef["Sizing"]["BucketResolution"] == 2048
+
+    (bdir / ".BuildArtifacts").mkdir(parents=True, exist_ok=True)
+    (bdir / ".BuildArtifacts" / "101_Mountain_Out_y0_x0.graw").write_bytes(b"cache")
+    tile_exr = bdir / "height_Out_y0_x0.exr"
+    tile_exr.write_bytes(b"exr")
+    assert swarm.list_outputs(bdir) == [tile_exr]
+
+
+def test_schema_syncs_legacy_example_ports_without_clobbering_mixer() -> None:
+    schema = {
+        "gaea_version": "3.0.0.3000",
+        "nodes": {
+            "Thermal": {
+                "json_type": "QuadSpinner.Gaea.Nodes.Thermal, Gaea.Nodes",
+                "params": {},
+                "ports": [
+                    ["In", "PrimaryIn, Required", "In"],
+                    ["Out", "PrimaryOut", "Out"],
+                    ["Deposits", "Out", "Loose"],
+                    ["DebrisHash", "Out", "DebrisHash"],
+                ],
+            },
+            "Mixer": {
+                "json_type": "QuadSpinner.Gaea.Nodes.Mixer, Gaea.Nodes",
+                "params": {},
+                "ports": [
+                    ["In", "PrimaryIn, Required", "In"],
+                    ["Out", "PrimaryOut", "Out"],
+                    ["Layer1", "In", "Layer1"],
+                    ["Mask1", "In", "Mask1"],
+                ],
+            },
+        },
+    }
+    data = {
+        "nodes": {
+            "Thermal": {
+                "params": {},
+                "ports": [["In", "PrimaryIn, Required"], ["Out", "PrimaryOut"], ["Deposits", "Out"]],
+            },
+            "Mixer": {
+                "params": {},
+                "ports": [
+                    ["In", "PrimaryIn, Required"],
+                    ["Out", "PrimaryOut"],
+                    ["Layer1", "In"],
+                    ["Mask1", "In"],
+                    ["Layer2", "In"],
+                    ["Mask2", "In"],
+                ],
+            },
+        },
+        "meta": {},
+    }
+    unmapped = {"gui_without_key": {}, "coverage": {}}
+    setup.apply_g3_schema(data, unmapped, schema, catalog())
+    assert ["DebrisHash", "Out"] in data["nodes"]["Thermal"]["ports"]
+    assert data["nodes"]["Thermal"]["port_display"] == {"Deposits": "Loose"}
+    assert ["Layer2", "In"] in data["nodes"]["Mixer"]["ports"]

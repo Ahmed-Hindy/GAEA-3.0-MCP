@@ -519,25 +519,62 @@ def bind(
 # -- build settings --------------------------------------------------------------------------------
 
 
+ORGANIZE_FILES = ("NodeSubFolder", "None")  # NodeSubFolder: every saved file; None: Swarm loads it
+HYBRID_SUBDIVISIONS = ("None", "Faster", "Balanced", "Slower")
+MIN_TILE = 256  # the smallest TileResolution in a saved file (512 px: 2 tiles of 256)
+MAX_SINGLE_RESOLUTION = 16384  # Gaea 3 BuildResolution enum ceiling (x512 .. x16384)
+MAX_TILED_RESOLUTION = 262144  # 256K tiled world ceiling
+
+
 def set_resolution(doc: dict[str, Any], resolution: int) -> None:
     """Change the build resolution the way the Build Settings dialog saves it.
 
     Captures 12a_res4096 (4096) and 08_profile (512): ``Resolution`` and ``BucketResolution`` take the
     value, ``TileResolution`` becomes ``min(1024, resolution / 2)``, ``NumberOfTiles`` their ratio, and
-    an empty ``PostBuildScript`` appears before ``ColorSpace``.
+    an empty ``PostBuildScript`` appears before ``ColorSpace``. For tiled builds (up to 262144 px), each
+    tile/bucket stays within ``MAX_SINGLE_RESOLUTION`` (16384 px).
     """
-    if resolution < 512 or resolution & (resolution - 1):
+    if resolution < 512 or resolution > MAX_TILED_RESOLUTION or resolution & (resolution - 1):
         raise GaeaError(
-            "bad_resolution", f"{resolution} is not a power of two from 512 up", "use 1024, 2048 …"
+            "bad_resolution",
+            f"{resolution} is not a power of two in 512..{MAX_TILED_RESOLUTION}",
+            "use 1024, 2048 … 16384 (or up to 262144 when tiled)",
         )
     build = asset(doc)["BuildDefinition"]
-    tile = min(1024, resolution // 2)
+    tiled = bd.is_tiled(build)
+    if resolution > MAX_SINGLE_RESOLUTION and not tiled:
+        raise GaeaError(
+            "resolution_requires_tiled",
+            f"{resolution} px exceeds Gaea's {MAX_SINGLE_RESOLUTION} px single-image limit",
+            "pass tiled=true (e.g. settings set_build resolution=32768 tiles=4 tiled=true)",
+        )
+    if tiled:
+        cur_tiles = bd.get(build, "NumberOfTiles") or 2
+        if (
+            isinstance(cur_tiles, int)
+            and cur_tiles >= 1
+            and not (cur_tiles & (cur_tiles - 1))
+            and MIN_TILE <= resolution // cur_tiles <= MAX_SINGLE_RESOLUTION
+        ):
+            count = cur_tiles
+        else:
+            count = max(2, resolution // MAX_SINGLE_RESOLUTION)
+            tile = resolution // count
+            while tile > MAX_SINGLE_RESOLUTION:
+                count *= 2
+                tile = resolution // count
+        tile = resolution // count
+        bucket = tile
+    else:
+        tile = min(1024, resolution // 2)
+        count = resolution // tile
+        bucket = resolution
     bd.put(
         build,
         Resolution=resolution,
-        BucketResolution=resolution,
+        BucketResolution=bucket,
         TileResolution=tile,
-        NumberOfTiles=resolution // tile,
+        NumberOfTiles=count,
     )
     if not bd.nested(build) and "PostBuildScript" not in build:  # Gaea 2 only (captures 12a, 08)
         items = list(build.items())
@@ -545,10 +582,6 @@ def set_resolution(doc: dict[str, Any], resolution: int) -> None:
         items.insert(cut, ("PostBuildScript", ""))
         build.clear()
         build.update(items)
-
-
-ORGANIZE_FILES = ("NodeSubFolder", "None")  # NodeSubFolder: every saved file; None: Swarm loads it
-MIN_TILE = 256  # the smallest TileResolution in a saved file (512 px: 2 tiles of 256)
 
 
 def set_tiles(doc: dict[str, Any], tiles: int) -> None:
@@ -559,13 +592,63 @@ def set_tiles(doc: dict[str, Any], tiles: int) -> None:
     """
     build = asset(doc)["BuildDefinition"]
     resolution = bd.get(build, "Resolution")
-    if tiles < 1 or tiles & (tiles - 1) or resolution // tiles < MIN_TILE:
+    tile_res = resolution // tiles if tiles >= 1 else 0
+    if tiles < 1 or tiles & (tiles - 1) or tile_res < MIN_TILE:
         raise GaeaError(
             "bad_tiles",
             f"{tiles} tiles do not fit {resolution} px",
             f"use a power of two up to {resolution // MIN_TILE}",
         )
-    bd.put(build, TileResolution=resolution // tiles, NumberOfTiles=tiles)
+    if bd.is_tiled(build) and tile_res > MAX_SINGLE_RESOLUTION:
+        raise GaeaError(
+            "tile_too_large",
+            f"{tiles} tiles at {resolution} px give {tile_res} px per tile (max {MAX_SINGLE_RESOLUTION} px)",
+            f"use at least {resolution // MAX_SINGLE_RESOLUTION} tiles per side",
+        )
+    bd.put(build, TileResolution=tile_res, NumberOfTiles=tiles)
+    if bd.is_tiled(build) and bd.nested(build):
+        bd.put(build, BucketResolution=tile_res)
+
+
+def set_tiled(doc: dict[str, Any], enabled: bool, hybrid_subdivision: str | None = None) -> None:
+    """Enable or disable tiled image export (Hybrid + CroppedTiles in Gaea 3, Split in Gaea 2)."""
+    if hybrid_subdivision is not None and hybrid_subdivision not in HYBRID_SUBDIVISIONS:
+        raise GaeaError(
+            "bad_hybrid_subdivision",
+            f"Unknown hybrid_subdivision {hybrid_subdivision!r}",
+            "use: " + ", ".join(HYBRID_SUBDIVISIONS),
+        )
+    build = asset(doc)["BuildDefinition"]
+    resolution = bd.get(build, "Resolution") or 1024
+    if not enabled and resolution > MAX_SINGLE_RESOLUTION:
+        raise GaeaError(
+            "resolution_requires_tiled",
+            f"Cannot disable tiled mode while resolution is {resolution} px (max {MAX_SINGLE_RESOLUTION} px)",
+            f"lower resolution to {MAX_SINGLE_RESOLUTION} or below first",
+        )
+    if not bd.nested(build):
+        bd.put(build, Type="Split" if enabled else "Standard")
+        return
+    if enabled:
+        sub = hybrid_subdivision or bd.get(build, "HybridSubdivision") or "Balanced"
+        tile_res = bd.get(build, "TileResolution") or min(1024, max(MIN_TILE, resolution // 2))
+        if tile_res > MAX_SINGLE_RESOLUTION:
+            count = max(2, resolution // MAX_SINGLE_RESOLUTION)
+            tile_res = resolution // count
+            bd.put(build, TileResolution=tile_res, NumberOfTiles=count)
+        bd.put(
+            build,
+            Type="Hybrid",
+            HybridSubdivision=sub,
+            OutputType="CroppedTiles",
+            BucketResolution=tile_res,
+        )
+        if bd.get(build, "PreserveTiledCache") is None:
+            bd.put(build, PreserveTiledCache=False)
+    else:
+        bd.put(build, Type="Standard", OutputType="SingleImage", BucketResolution=resolution)
+        if isinstance(build.get("Mode"), dict):
+            build["Mode"].pop("HybridSubdivision", None)
 
 
 def set_organize(doc: dict[str, Any], value: str) -> None:

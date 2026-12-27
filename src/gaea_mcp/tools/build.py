@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from ..config import get_config
 from ..core import builddef as bd
+from ..core import features as ft
 from ..core import graph as g
 from ..core import manifest as build_manifest
 from ..core import views
@@ -181,6 +182,12 @@ def start_builds(
             return NOT_CONFIRMED
         resolution, swarm_resolution = found["Size"], None
         what = f" (region {found['Name']})"
+        if cfg.major >= 3:
+            notes.append(
+                "Gaea 3 Swarm (3.0.0.3000): headless --Region builds have an upstream Swarm bug that "
+                "ignores region offsets and may skip non-terminal exports; prefer tiled builds "
+                "(settings set_build tiles=4 tiled=true)"
+            )
     elif profile:
         profiles = asset(doc).get("BuildProfiles", {})
         if profile not in profiles:
@@ -202,6 +209,16 @@ def start_builds(
         swarm_resolution = resolution
     check_resolution(resolution)
     assert resolution is not None
+    if (
+        action != "region"
+        and resolution > ft.MAX_SINGLE_RESOLUTION
+        and not bd.is_tiled(asset(doc)["BuildDefinition"])
+    ):
+        raise GaeaError(
+            "resolution_requires_tiled",
+            f"{resolution} px exceeds Gaea's {ft.MAX_SINGLE_RESOLUTION} px single-image limit",
+            "enable tiled output first: settings set_build resolution=32768 tiles=4 tiled=true",
+        )
     if resolution >= CONFIRM_FROM and action != "region":
         question = _big_question(action, file, resolution, profile, count, values)
         if not must_confirm(answer, question or f"Build {path.name} at {resolution} px", confirm):
@@ -532,7 +549,11 @@ def register(mcp: MCPServer) -> None:
         ],
         resolution: Annotated[
             int | None,
-            Field(ge=0, le=16384, description="512, 1024, 2048 …; default: draft (1024); 0 = the file's own"),
+            Field(
+                ge=0,
+                le=262144,
+                description="512..16384 (up to 262144 when tiled); default: draft (1024); 0 = file's own",
+            ),
         ] = None,
         seed: Annotated[int | None, Field(ge=0, le=2147483647, description="mutation seed")] = None,
         variables: Annotated[
@@ -594,7 +615,8 @@ def register(mcp: MCPServer) -> None:
             str | None, Field(max_length=260, description="estimate: terrain name or path")
         ] = None,
         resolution: Annotated[
-            int | None, Field(ge=512, le=16384, description="estimate: default the file's own")
+            int | None,
+            Field(ge=512, le=262144, description="estimate: default the file's own"),
         ] = None,
     ) -> str:
         """Build jobs: status, cancel, queue, outputs (files), report (node log), estimate (time, size)."""

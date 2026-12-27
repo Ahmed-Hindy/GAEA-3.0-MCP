@@ -34,6 +34,7 @@ finished job leaves ``.job.json`` in its build folder, so it can still be read a
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import queue
@@ -60,6 +61,7 @@ FAILURE_MARKS = ("failed to load", "build failed", "unhandled exception", " err 
 JOB_FILE = ".job.json"
 VARS_FILE = "vars.json"
 BUILD_COPY = ".build.terrain"  # Gaea 3: the terrain copy that points Swarm at the build folder
+BUILD_ARTIFACTS_DIR = ".buildartifacts"  # Gaea 3: intermediate .graw bucket cache inside build folder
 CONSOLE_FILE = "swarm.txt"  # Gaea 3: Swarm's console output
 REPORT_FILE = "report.txt"  # Gaea 3: written by Swarm itself
 MANIFEST_FILE = "build_manifest.json"  # reproducible build metadata
@@ -192,13 +194,38 @@ def swarm_command(
     return args
 
 
-def build_copy(terrain: Path, buildpath: Path) -> Path:
-    """Gaea 3: a copy of ``terrain`` in ``buildpath`` that writes its files into ``buildpath``."""
+def build_copy(
+    terrain: Path,
+    buildpath: Path,
+    region: str | None = None,
+    resolution: int | None = None,
+) -> Path:
+    """Gaea 3: copy ``terrain`` into ``buildpath`` with ``Destination`` (and tiled/region scope) set."""
+    from . import features as ft
     from .serializer import dumps, read_terrain
 
     doc = read_terrain(terrain)
-    build = doc["Assets"]["$values"][0]["BuildDefinition"]
+    asset_obj = doc["Assets"]["$values"][0]
+    build = asset_obj["BuildDefinition"]
     bd.put(build, Destination=str(buildpath))
+    if bd.is_tiled(build):
+        if bd.get(build, "PreserveTiledCache") is None:
+            bd.put(build, PreserveTiledCache=False)
+        if resolution is not None:
+            ft.set_resolution(doc, resolution)
+    if region and bd.nested(build):
+        regions = asset_obj["Terrain"].get("Regions", {}).get("$values", [])
+        found = next((r for r in regions if r.get("Name") == region), None)
+        if found is not None:
+            build.setdefault("Mode", {})["Type"] = "Region"
+            scope = build.setdefault("Scope", {})
+            scope["Portion"] = found
+            if "ProportionatePosition" in found:
+                scope["Position"] = copy.deepcopy(found["ProportionatePosition"])
+            else:
+                scope.pop("Position", None)
+            size = int(found["Size"])
+            bd.put(build, Resolution=size, BucketResolution=size)
     buildpath.mkdir(parents=True, exist_ok=True)
     target = buildpath / BUILD_COPY
     target.write_text(dumps(doc), encoding="utf-8", newline="")
@@ -382,9 +409,15 @@ def job_progress(job: Job, path: Path) -> dict[str, Any]:
 
 
 def list_outputs(buildpath: Path, since: float = 0.0) -> list[Path]:
-    """Files a build wrote into its folder (any depth), without the MCP's own side files."""
+    """Files a build wrote into its folder (any depth), without side files or .BuildArtifacts."""
     try:
-        found = [p for p in buildpath.rglob("*") if p.is_file() and p.name not in SIDE_FILES]
+        found = [
+            p
+            for p in buildpath.rglob("*")
+            if p.is_file()
+            and p.name not in SIDE_FILES
+            and not any(part.lower() == BUILD_ARTIFACTS_DIR for part in p.relative_to(buildpath).parts)
+        ]
     except OSError:
         return []
     return sorted(p for p in found if p.suffix.lower() != ".terrain" and p.stat().st_mtime >= since - 1)
@@ -489,9 +522,25 @@ class JobManager:
             vars_file = buildpath / VARS_FILE
             vars_file.write_text(json.dumps(job.variables), encoding="utf-8")
         g3 = cfg.major >= 3
-        terrain = build_copy(Path(job.terrain), buildpath) if g3 else Path(job.terrain)
+        cli_resolution = job.resolution
+        if g3:
+            from .serializer import read_terrain
+
+            src_tiled = bd.is_tiled(bd.definition(read_terrain(Path(job.terrain))))
+            terrain = build_copy(
+                Path(job.terrain),
+                buildpath,
+                region=job.region,
+                resolution=job.resolution if src_tiled else None,
+            )
+            if src_tiled:
+                # Swarm's --Resolution flag accepts at most 16384 and overrides Hybrid tiled sizing;
+                # build_copy already wrote the target tiled Sizing into .build.terrain.
+                cli_resolution = None
+        else:
+            terrain = Path(job.terrain)
         args = swarm_command(
-            cfg, terrain, buildpath, job.resolution, job.seed, vars_file, job.profile, job.region
+            cfg, terrain, buildpath, cli_resolution, job.seed, vars_file, job.profile, job.region
         )
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW

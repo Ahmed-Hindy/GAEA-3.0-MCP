@@ -15,16 +15,21 @@ from .skeleton import asset
 # Gaea 2 key -> path in Gaea 3's nested BuildDefinition
 G3_PATHS: dict[str, tuple[str, ...]] = {
     "Type": ("Mode", "Type"),
+    "HybridSubdivision": ("Mode", "HybridSubdivision"),
     "Destination": ("Output", "Destination"),
+    "OutputType": ("Output", "Type"),
     "OrganizeFiles": ("Output", "OrganizeFiles"),
     "ColorSpace": ("Output", "ColorSpace"),
-    "PostBuildScript": ("Output", "PostBuildScript"),  # unconfirmed in Gaea 3 (no saved file has it)
+    "PostBuildScript": ("Runtime", "PostBuildScript"),
+    "PreserveTiledCache": ("Runtime", "PreserveTiledCache"),
     "Resolution": ("Sizing", "Resolution"),
     "BakeResolution": ("Sizing", "BakeResolution"),
     "BucketResolution": ("Sizing", "BucketResolution"),
     "EdgeBlending": ("Sizing", "EdgeBlending"),
     "TileResolution": ("Tiles", "Resolution"),
     "NumberOfTiles": ("Tiles", "CountPerAxis"),
+    "OverlappingPixels": ("Tiles", "OverlappingPixels"),
+    "FlipY": ("Tiles", "FlipY"),
     "TileZeroIndex": ("Tiles", "Naming", "ZeroIndex"),
     "TilePattern": ("Tiles", "Naming", "Pattern"),
 }
@@ -33,6 +38,13 @@ G3_PATHS: dict[str, tuple[str, ...]] = {
 def nested(build: dict[str, Any]) -> bool:
     """True for Gaea 3's layout."""
     return isinstance(build.get("Sizing"), dict)
+
+
+def is_tiled(build: dict[str, Any]) -> bool:
+    """True when the build outputs cropped image tiles (CroppedTiles in Gaea 3, Split in Gaea 2)."""
+    if nested(build):
+        return get(build, "OutputType") == "CroppedTiles"
+    return get(build, "Type") == "Split"
 
 
 def definition(doc: dict[str, Any]) -> dict[str, Any]:
