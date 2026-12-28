@@ -490,6 +490,7 @@ uv run python scripts/check_g3_mcp.py
 [MIT](LICENSE).
 
 GAEA 3.0 - MCP — Gaea 3.0 port & v2.x development by **Jérôme Le Gousse** (JLG-WOCFR-DEV).
+
 Original Gaea 2 creator: Thilothaman Viswesvaran
 
 Gaea is a product of QuadSpinner. This project is not affiliated with or endorsed by QuadSpinner.
