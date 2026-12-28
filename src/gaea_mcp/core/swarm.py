@@ -615,6 +615,7 @@ class JobManager:
         cli_resolution = job.resolution
         preserve_tiled_cache = False
         ignore_cache = True
+        src_tiled = False
         if g3:
             from . import bake
             from .serializer import read_terrain
@@ -657,6 +658,15 @@ class JobManager:
             job.region,
             ignore_cache=ignore_cache,
         )
+        if cfg.use_swarmhost and not (g3 and src_tiled) and not job.region:
+            from . import swarmhost
+
+            sh_state = swarmhost.ensure_warm(cfg)
+            if sh_state.available:
+                args[0] = str(cfg.swarmhost_exe)
+                log.info("swarm job %s: using warm SwarmHost (%s)", job.id, sh_state.mode)
+            else:
+                log.info("swarm job %s: using Gaea.Swarm.exe (%s)", job.id, sh_state.reason)
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = subprocess.SW_HIDE

@@ -311,6 +311,8 @@ def make_scene(
         uinfo = verified.get("usd") or {}
         checks["usd_written"] = bool(uinfo.get("bytes", 0) > 0)
         checks["usd_meters_per_unit"] = uinfo.get("meters_per_unit") == 1.0
+        checks["usd_up_axis_y"] = uinfo.get("up_axis") == "Y"
+        checks["usd_materials_bound"] = int(uinfo.get("materials", 0)) >= 1
 
     return {
         "hip_file": built["hip_file"],

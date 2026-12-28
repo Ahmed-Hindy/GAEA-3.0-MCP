@@ -104,10 +104,15 @@ class Config:
     )
     blender_path: str = ""  # blender.exe; empty: the newest one in Program Files
     houdini_path: str = ""  # hython.exe or Houdini folder; empty: newest in Program Files
+    use_swarmhost: bool = True  # probe/reuse Gaea.SwarmHost.exe warm daemon for non-tiled builds
 
     @property
     def swarm_exe(self) -> Path:
         return self.gaea_path / SWARM_EXE
+
+    @property
+    def swarmhost_exe(self) -> Path:
+        return self.gaea_path / "Gaea.SwarmHost.exe"
 
     @property
     def gaea_exe(self) -> Path:

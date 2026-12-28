@@ -26,6 +26,7 @@ from .config import (
     gaea_version,
     get_config,
 )
+from .core import swarmhost
 from .core.crashes import crash_lines
 from .logging_setup import setup_logging, tail_log
 from .strict import make_strict
@@ -127,6 +128,7 @@ def _info(cfg: Config) -> list[str]:
         f"Projects: {'; '.join(str(p) for p in cfg.promote_dirs)}",
         f"Logs: {cfg.log_dir} [{_mark(cfg.log_dir.is_dir())}]",
         f"Code: {cfg.code_dir} (never written)",
+        swarmhost.status_line(cfg),
         setup.status_line(cfg)[1],
     ]
 

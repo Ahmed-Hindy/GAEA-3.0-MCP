@@ -59,6 +59,140 @@ def _build_material(matnet: Any, name: str, color_tex: str | None) -> Any:
         return princ
 
 
+def _build_solaris_mtlx(
+    ml: Any, mat_name: str, color_tex: str | None, mask_names: set[str]
+) -> Any:
+    """Create a mask-driven MaterialX shader inside a Solaris ``materiallibrary`` LOP.
+
+    Exposes named ``mtlxconstant`` parameter nodes (``cliff_tint``, ``strata_tint``,
+    ``strata_strength``, ``flow_tint``, ``flow_darkening``, ``roughness_base``,
+    ``roughness_flow``) so downstream USD override layers can tweak lookdev in milliseconds.
+    """
+    sub = ml.createNode("subnet", mat_name)
+    sub.setMaterialFlag(True)
+
+    def _const_color(cname: str, rgb: tuple[float, float, float]) -> Any:
+        node = sub.createNode("mtlxconstant", cname)
+        if node.parm("signature"):
+            node.parm("signature").set("color3")
+        node.parm("value_color3r").set(rgb[0]) if node.parm("value_color3r") else None
+        node.parm("value_color3g").set(rgb[1]) if node.parm("value_color3g") else None
+        node.parm("value_color3b").set(rgb[2]) if node.parm("value_color3b") else None
+        if node.parm("default_color3r"):
+            node.parm("default_color3r").set(rgb[0])
+            node.parm("default_color3g").set(rgb[1])
+            node.parm("default_color3b").set(rgb[2])
+        return node
+
+    def _const_float(cname: str, val: float) -> Any:
+        node = sub.createNode("mtlxconstant", cname)
+        if node.parm("signature"):
+            node.parm("signature").set("float")
+        if node.parm("value"):
+            node.parm("value").set(val)
+        elif node.parm("default"):
+            node.parm("default").set(val)
+        return node
+
+    cliff_tint = _const_color("cliff_tint", (1.0, 1.0, 1.0))
+    strata_tint = _const_color("strata_tint", (0.76, 0.52, 0.36))
+    strata_strength = _const_float("strata_strength", 0.22)
+    flow_tint = _const_color("flow_tint", (0.46, 0.38, 0.32))
+    flow_darkening = _const_float("flow_darkening", 0.30)
+    roughness_base = _const_float("roughness_base", 0.85)
+    roughness_flow = _const_float("roughness_flow", 0.50)
+
+    if color_tex:
+        base_src = sub.createNode("mtlximage", "albedo_tex")
+        if base_src.parm("signature"):
+            base_src.parm("signature").set("color3")
+        base_src.parm("file").set(color_tex)
+    else:
+        base_src = _const_color("albedo_const", (0.62, 0.44, 0.31))
+
+    tinted = sub.createNode("mtlxmultiply", "base_tinted")
+    if tinted.parm("signature"):
+        tinted.parm("signature").set("color3")
+    tinted.setNamedInput("in1", base_src, "out")
+    tinted.setNamedInput("in2", cliff_tint, "out")
+    cur_color = tinted
+
+    if "strata" in mask_names:
+        strata_gp = sub.createNode("mtlxgeompropvalue", "strata_mask")
+        if strata_gp.parm("signature"):
+            strata_gp.parm("signature").set("float")
+        strata_gp.parm("geomprop").set("strata")
+
+        strata_mul = sub.createNode("mtlxmultiply", "strata_tinted")
+        if strata_mul.parm("signature"):
+            strata_mul.parm("signature").set("color3")
+        strata_mul.setNamedInput("in1", cur_color, "out")
+        strata_mul.setNamedInput("in2", strata_tint, "out")
+
+        strata_amt = sub.createNode("mtlxmultiply", "strata_amt")
+        if strata_amt.parm("signature"):
+            strata_amt.parm("signature").set("float")
+        strata_amt.setNamedInput("in1", strata_gp, "out")
+        strata_amt.setNamedInput("in2", strata_strength, "out")
+
+        strata_mix = sub.createNode("mtlxmix", "strata_mix")
+        if strata_mix.parm("signature"):
+            strata_mix.parm("signature").set("color3")
+        strata_mix.setNamedInput("bg", cur_color, "out")
+        strata_mix.setNamedInput("fg", strata_mul, "out")
+        strata_mix.setNamedInput("mix", strata_amt, "out")
+        cur_color = strata_mix
+
+    cur_rough = roughness_base
+    if "flow" in mask_names:
+        flow_gp = sub.createNode("mtlxgeompropvalue", "flow_mask")
+        if flow_gp.parm("signature"):
+            flow_gp.parm("signature").set("float")
+        flow_gp.parm("geomprop").set("flow")
+
+        flow_mul = sub.createNode("mtlxmultiply", "flow_tinted")
+        if flow_mul.parm("signature"):
+            flow_mul.parm("signature").set("color3")
+        flow_mul.setNamedInput("in1", cur_color, "out")
+        flow_mul.setNamedInput("in2", flow_tint, "out")
+
+        flow_amt = sub.createNode("mtlxmultiply", "flow_amt")
+        if flow_amt.parm("signature"):
+            flow_amt.parm("signature").set("float")
+        flow_amt.setNamedInput("in1", flow_gp, "out")
+        flow_amt.setNamedInput("in2", flow_darkening, "out")
+
+        flow_mix = sub.createNode("mtlxmix", "flow_mix")
+        if flow_mix.parm("signature"):
+            flow_mix.parm("signature").set("color3")
+        flow_mix.setNamedInput("bg", cur_color, "out")
+        flow_mix.setNamedInput("fg", flow_mul, "out")
+        flow_mix.setNamedInput("mix", flow_amt, "out")
+        cur_color = flow_mix
+
+        rough_mix = sub.createNode("mtlxmix", "roughness_mix")
+        if rough_mix.parm("signature"):
+            rough_mix.parm("signature").set("float")
+        rough_mix.setNamedInput("bg", roughness_base, "out")
+        rough_mix.setNamedInput("fg", roughness_flow, "out")
+        rough_mix.setNamedInput("mix", flow_amt, "out")
+        cur_rough = rough_mix
+
+    surf = sub.createNode("mtlxstandard_surface", "surface")
+    surf.parm("specular").set(0.15)
+    surf.setNamedInput("base_color", cur_color, "out")
+    surf.setNamedInput("specular_roughness", cur_rough, "out")
+
+    out = sub.createNode("subnetconnector", "surface_output")
+    out.parm("connectorkind").set("output")
+    out.parm("parmname").set("surface")
+    out.parm("parmlabel").set("Surface")
+    out.parm("parmtype").set("surface")
+    out.setInput(0, surf)
+    sub.layoutChildren()
+    return sub
+
+
 def build_scene(spec: dict[str, Any]) -> dict[str, Any]:
     hou.hipFile.clear(suppress_save_prompt=True)
     name = spec["name"]
@@ -131,7 +265,12 @@ def build_scene(spec: dict[str, Any]) -> dict[str, Any]:
         mat_sop = geo.createNode("material", f"mat_{tag}")
         mat_sop.setInput(0, uv)
         mat_sop.parm("shop_materialpath1").set(tile_mtl.path())
-        merge_mesh.setNextInput(mat_sop)
+
+        prim_nm = geo.createNode("attribwrangle", f"name_{tag}")
+        prim_nm.setInput(0, mat_sop)
+        prim_nm.parm("class").set("primitive")
+        prim_nm.parm("snippet").set(f's@name = "tile_{tag}";')
+        merge_mesh.setNextInput(prim_nm)
 
     out_hf = geo.createNode("null", "OUT_HEIGHTFIELD")
     out_hf.setInput(0, merge_hf)
@@ -165,15 +304,24 @@ def build_scene(spec: dict[str, Any]) -> dict[str, Any]:
         cfg_layer.parm("setmetersperunit").set(1)
         cfg_layer.parm("metersperunit").set(1.0)
         cfg_layer.parm("setupaxis").set(1)
-        for axis_token in ("Y", "y"):
-            try:
-                cfg_layer.parm("upaxis").set(axis_token)
-                break
-            except Exception:  # noqa: BLE001
-                continue
+        cfg_layer.parm("upaxis").set("y")
+
+        ml = stage.createNode("materiallibrary", "terrain_materials")
+        ml.setInput(0, cfg_layer)
+        ml.parm("matpathprefix").set("/World/Looks/")
+        ml.parm("materials").set(len(tiles))
+        for idx, entry in enumerate(tiles, start=1):
+            tag = f"y{int(entry['y'])}_x{int(entry['x'])}"
+            mat_name = f"{name}_{tag}_mtl"
+            mask_names = set((entry.get("masks") or {}).keys())
+            _build_solaris_mtlx(ml, mat_name, entry.get("color"), mask_names)
+            ml.parm(f"matnode{idx}").set(mat_name)
+            ml.parm(f"matpath{idx}").set(f"/World/Looks/{mat_name}")
+            ml.parm(f"assign{idx}").set(1)
+            ml.parm(f"geopath{idx}").set(f"/World/Terrain/tile_{tag}")
 
         rop = stage.createNode("usd_rop", "export_terrain_usd")
-        rop.setInput(0, cfg_layer)
+        rop.setInput(0, ml)
         rop.parm("savestyle").set("flattenalllayers")
         usd_path = str(Path(spec["output_dir"]) / f"{name}.usdc")
         rop.parm("lopoutput").set(usd_path)
@@ -232,6 +380,12 @@ def verify_scene(spec: dict[str, Any]) -> dict[str, Any]:
             root_prim = st.GetPseudoRoot()
         rng = bc.ComputeWorldBound(root_prim).ComputeAlignedRange()
         mn, mx = rng.GetMin(), rng.GetMax()
+        looks_prim = st.GetPrimAtPath("/World/Looks")
+        material_count = (
+            sum(1 for p in Usd.PrimRange(looks_prim) if p.GetTypeName() == "Material")
+            if looks_prim.IsValid()
+            else 0
+        )
         usd_info = {
             "span_x_m": round(float(mx[0] - mn[0]), 3),
             "span_y_m": round(float(mx[1] - mn[1]), 3),
@@ -240,6 +394,7 @@ def verify_scene(spec: dict[str, Any]) -> dict[str, Any]:
             "y_max_m": round(float(mx[1]), 3),
             "meters_per_unit": float(UsdGeom.GetStageMetersPerUnit(st)),
             "up_axis": str(UsdGeom.GetStageUpAxis(st)),
+            "materials": material_count,
             "bytes": Path(usd_path).stat().st_size,
         }
 

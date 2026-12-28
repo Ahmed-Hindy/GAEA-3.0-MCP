@@ -542,3 +542,128 @@ def test_gaea3_reuses_verified_gui_bakes_and_falls_back_when_missing(
     mgr.wait(mgr.submit(j2), 20)
     assert j2.state == "done"
     assert "--IgnoreCache" in seen_args[-1]
+
+
+def test_swarmhost_probe_skips_empty_fake_and_caches_license_fallback(
+    tmp_path: Path, g3_cfg, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from gaea_mcp.core import swarmhost
+
+    swarmhost.clear_cache()
+    exe = g3_cfg.swarmhost_exe
+    exe.write_bytes(b"")
+    assert swarmhost.ensure_warm(g3_cfg).mode == "empty"
+
+    # Non-empty binary returning license error -> fallback cached (only 1 Popen call)
+    exe.write_bytes(b"fake-exe-bytes")
+    calls: list[list[str]] = []
+
+    class FakeProc:
+        pid = 999991
+
+        def __init__(self, lines: list[str]) -> None:
+            self.stdout = io.StringIO("\n".join(lines) + "\n")
+            self._rc: int | None = None
+
+        def poll(self) -> int | None:
+            return self._rc
+
+    monkeypatch.setattr(swarmhost, "_find_existing", lambda _exe: None)
+    monkeypatch.setattr(swarmhost, "_kill_pid", lambda _pid: None)
+
+    def fake_popen_bad(cmd, **_kw):
+        calls.append(list(cmd))
+        return FakeProc(
+            ["Initializing environment.", "ERROR! Failed to initialize SwarmHost: License is not valid."]
+        )
+
+    monkeypatch.setattr(swarmhost.subprocess, "Popen", fake_popen_bad)
+    s1 = swarmhost.ensure_warm(g3_cfg, timeout_s=2.0)
+    s2 = swarmhost.ensure_warm(g3_cfg, timeout_s=2.0)
+    assert not s1.available and s1.mode == "fallback_swarm"
+    assert "License is not valid" in s1.reason
+    assert s2 == s1 and len(calls) == 1
+    assert "fallback" in swarmhost.status_line(g3_cfg)
+
+    # Clear cache and verify ready marker caches warm_spawned
+    swarmhost.clear_cache()
+    monkeypatch.setattr(swarmhost.psutil, "pid_exists", lambda _pid: True)
+    monkeypatch.setattr(
+        swarmhost.subprocess,
+        "Popen",
+        lambda cmd, **_kw: FakeProc(["Initializing environment.", "Primary instance running."]),
+    )
+    s3 = swarmhost.ensure_warm(g3_cfg, timeout_s=2.0)
+    assert s3.available and s3.mode == "warm_spawned"
+    swarmhost._spawned_pid = None
+    swarmhost.clear_cache()
+
+
+def test_insert_lookdev_gates_adds_macro_and_erosion_gates(g3_cfg) -> None:
+    from gaea_mcp.core import gates
+    from gaea_mcp.core import graph as g
+    from gaea_mcp.core.skeleton import nodes
+    from gaea_mcp.core.templates import get_templates
+
+    doc = new_terrain(g3_cfg)
+    tpls = get_templates()
+    mtn = add_node(doc, template("Mountain"))
+    ero = add_node(doc, template("Erosion2"))
+    thm = add_node(doc, template("Thermal"))
+    col = add_node(doc, template("Colorize"))
+    msk = add_node(doc, template("Slope"))
+    g.connect(doc, mtn["Id"], ero["Id"], "Out", "In")
+    g.connect(doc, ero["Id"], thm["Id"], "Out", "In")
+    g.connect(doc, thm["Id"], col["Id"], "Out", "In")
+    g.connect(doc, thm["Id"], msk["Id"], "Out", "In")
+
+    actions, _warnings = gates.insert_lookdev_gates(doc, tpls)
+    assert any("inserted MacroGate" in a for a in actions)
+    assert any("inserted ErosionGate" in a for a in actions)
+    all_nodes = nodes(doc).values()
+    macro = next(n for n in all_nodes if n.get("Name") == "MacroGate")
+    egate = next(n for n in all_nodes if n.get("Name") == "ErosionGate")
+    assert macro["Ports"]["$values"][0]["Record"]["From"] == mtn["Id"]
+    assert ero["Ports"]["$values"][0]["Record"]["From"] == macro["Id"]
+    assert col["Ports"]["$values"][0]["Record"]["From"] == egate["Id"]
+    assert msk["Ports"]["$values"][0]["Record"]["From"] == egate["Id"]
+
+    # Running a second time is idempotent
+    actions2, _ = gates.insert_lookdev_gates(doc, tpls)
+    assert all("already present" in a for a in actions2)
+
+
+def test_lookdev_pure_python_override_usda_and_contact_sheet_stitch(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from gaea_mcp.core import lookdev
+
+    usda = tmp_path / "lookdev_overrides.usda"
+    lookdev.write_overrides_usda_fast(
+        usda,
+        ["/World/Looks/canyon_y0_x1_mtl"],
+        {"cliff_tint": [1.1, 0.85, 0.65], "strata_strength": 0.65},
+    )
+    text = usda.read_text(encoding="utf-8")
+    assert 'over "canyon_y0_x1_mtl"' in text
+    assert "color3f inputs:value = (1.1, 0.85, 0.65)" in text
+    assert "float inputs:value = 0.65" in text
+
+    panels: list[Path] = []
+    for i, rgb in enumerate(((180, 90, 60), (90, 140, 180), (120, 160, 90), (200, 170, 100)), start=1):
+        p = tmp_path / f"p{i}.png"
+        Image.new("RGB", (160, 90), rgb).save(p)
+        panels.append(p)
+    sheet = tmp_path / "sheet.jpg"
+    lookdev.stitch_contact_sheet(
+        panels,
+        ["1. Aerial", "2. Eye", "3. Grazing", "4. Rim"],
+        sheet,
+        "test footer",
+        panel_size=(160, 90),
+    )
+    assert sheet.is_file()
+    with Image.open(sheet) as im:
+        assert im.size == (320, 214)

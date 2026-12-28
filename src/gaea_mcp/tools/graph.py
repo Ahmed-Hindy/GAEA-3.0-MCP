@@ -18,7 +18,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from ..config import get_config
-from ..core import bake, views
+from ..core import bake, gates, views
 from ..core import features as ft
 from ..core import graph as g
 from ..core import graph_ops as ops
@@ -68,6 +68,7 @@ GraphAction = Literal[
     "reorder_modifiers",
     "set_expression",
     "insert_chokepoint",
+    "insert_lookdev_gates",
 ]
 ACTIONS = " | ".join(GraphAction.__args__)  # type: ignore[attr-defined]
 NOTE_GAP = 260.0  # a note without a position is put this far above the node or the graph
@@ -343,6 +344,13 @@ def edit_graph(
         done = f"{views.label(target)}: " + (", ".join(changed) or "no change")
     elif action == "auto_layout":
         done = f"laid out {g.auto_layout(doc)} nodes"
+    elif action == "insert_lookdev_gates":
+        gate_lines, gate_warnings = gates.insert_lookdev_gates(doc, templates)
+        warnings.extend(gate_warnings)
+        done = "; ".join(gate_lines)
+        warnings.append(
+            "next: open in Gaea 3, bake ErosionGate once, save, then rebuild with use_cache=true"
+        )
     else:
         done = feature(
             doc,
