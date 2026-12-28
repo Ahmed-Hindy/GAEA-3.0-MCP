@@ -37,8 +37,10 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import queue
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -408,6 +410,60 @@ def job_progress(job: Job, path: Path) -> dict[str, Any]:
     return progress
 
 
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def clean_build_artifacts(buildpath: Path, preserve: bool = False) -> int:
+    """Remove Gaea 3's ``.BuildArtifacts`` bucket cache after Swarm exits unless ``preserve`` is True.
+
+    Swarm 3.0.0.3000 prints ``Cleaning tiled cache...`` with ``PreserveTiledCache: false``, yet leaves
+    hundreds of GB of ``.graw`` bucket files behind on disk (e.g. 243 GB on a 32K 4x4 build).
+    Refuses symlinks, junctions, and any path escaping ``buildpath``. Returns bytes freed.
+    """
+    if preserve or not buildpath.is_dir() or _is_link(buildpath):
+        return 0
+    root = buildpath.resolve()
+    freed = 0
+    try:
+        children = list(buildpath.iterdir())
+    except OSError:
+        return 0
+    for child in children:
+        if child.name.lower() != BUILD_ARTIFACTS_DIR or not child.is_dir() or _is_link(child):
+            continue
+        try:
+            resolved = child.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(root) or resolved == root:
+            continue
+        has_link = False
+        size = 0
+        for sub_root, sub_dirs, sub_files in os.walk(child, followlinks=False):
+            for entry in (*sub_dirs, *sub_files):
+                if _is_link(Path(sub_root) / entry):
+                    has_link = True
+                    break
+            if has_link:
+                break
+            for fname in sub_files:
+                try:
+                    size += (Path(sub_root) / fname).stat().st_size
+                except OSError:
+                    continue
+        if has_link:
+            log.warning("refused to clean %s: contains a symlink or junction", child)
+            continue
+        try:
+            shutil.rmtree(child)
+            freed += size
+            log.info("cleaned %s (%d bytes freed)", child, size)
+        except OSError as exc:
+            log.warning("failed to clean %s: %s", child, exc)
+    return freed
+
+
 def list_outputs(buildpath: Path, since: float = 0.0) -> list[Path]:
     """Files a build wrote into its folder (any depth), without side files or .BuildArtifacts."""
     try:
@@ -523,10 +579,13 @@ class JobManager:
             vars_file.write_text(json.dumps(job.variables), encoding="utf-8")
         g3 = cfg.major >= 3
         cli_resolution = job.resolution
+        preserve_tiled_cache = False
         if g3:
             from .serializer import read_terrain
 
-            src_tiled = bd.is_tiled(bd.definition(read_terrain(Path(job.terrain))))
+            src_build = bd.definition(read_terrain(Path(job.terrain)))
+            src_tiled = bd.is_tiled(src_build)
+            preserve_tiled_cache = bool(bd.get(src_build, "PreserveTiledCache"))
             terrain = build_copy(
                 Path(job.terrain),
                 buildpath,
@@ -588,6 +647,8 @@ class JobManager:
         job.slept_s = round(slept, 1) if slept > 2 else 0.0  # below: clock corrections
         job.exit_code = proc.returncode
         job.pid = None
+        if g3:
+            clean_build_artifacts(buildpath, preserve=preserve_tiled_cache)
         job.outputs = [str(p) for p in list_outputs(buildpath, job.started)]
         found = find_log(cfg, job)
         if found:

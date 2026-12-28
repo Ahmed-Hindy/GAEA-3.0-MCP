@@ -361,6 +361,43 @@ def test_gaea3_build_copy_populates_region_scope_and_filters_artifacts(tmp_path:
     tile_exr = bdir / "height_Out_y0_x0.exr"
     tile_exr.write_bytes(b"exr")
     assert swarm.list_outputs(bdir) == [tile_exr]
+    assert swarm.clean_build_artifacts(bdir, preserve=True) == 0
+    assert (bdir / ".BuildArtifacts").is_dir()
+    assert swarm.clean_build_artifacts(bdir, preserve=False) == 5
+    assert not (bdir / ".BuildArtifacts").exists()
+    assert tile_exr.is_file()
+
+
+def test_gaea3_job_cleans_build_artifacts_unless_preserved(
+    tmp_path: Path, g3_cfg, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from gaea_mcp.core import features as ft
+    from gaea_mcp.core.serializer import write_terrain
+
+    for keep in (False, True):
+        doc = new_terrain(g3_cfg)
+        ft.set_tiled(doc, True)
+        ft.set_resolution(doc, 2048)
+        ft.set_tiles(doc, 2)
+        bd.put(bd.definition(doc), PreserveTiledCache=keep)
+        t_path = write_terrain(doc, tmp_path / f"t_{keep}.terrain", cfg=g3_cfg)
+        bdir = tmp_path / f"out_{keep}"
+        code = (
+            f"from pathlib import Path; b = Path({str(bdir)!r}); "
+            "(b / '.BuildArtifacts').mkdir(parents=True, exist_ok=True); "
+            "(b / '.BuildArtifacts' / '101_Out_y0_x0.graw').write_bytes(b'1234567'); "
+            "(b / 'height_Out_y0_x0.exr').write_bytes(b'exr'); "
+            "(b / 'report.txt').write_text('Result: Success\\nNode failure events: 0\\n')"
+        )
+        monkeypatch.setattr(swarm, "swarm_command", lambda *a, _c=code, **k: [sys.executable, "-c", _c])
+        mgr = swarm.JobManager(g3_cfg)
+        job = swarm.Job(id=f"j-{keep}", terrain=str(t_path), buildpath=str(bdir), timeout_s=20)
+        mgr.wait(mgr.submit(job), 20)
+        assert job.state == "done", job.message
+        assert (bdir / ".BuildArtifacts").exists() is keep
+        assert [Path(p).name for p in job.outputs] == ["height_Out_y0_x0.exr"]
 
 
 def test_schema_syncs_legacy_example_ports_without_clobbering_mixer() -> None:
