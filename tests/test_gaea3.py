@@ -440,3 +440,105 @@ def test_schema_syncs_legacy_example_ports_without_clobbering_mixer() -> None:
     assert ["DebrisHash", "Out"] in data["nodes"]["Thermal"]["ports"]
     assert data["nodes"]["Thermal"]["port_display"] == {"Deposits": "Loose"}
     assert ["Layer2", "In"] in data["nodes"]["Mixer"]["ports"]
+
+
+def test_tiled_preview_mosaic_single_tile_and_corridor_promote(tmp_path: Path, cfg, g3_cfg) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from gaea_mcp.core import features as ft
+    from gaea_mcp.core import houdini, scale, tiles
+    from gaea_mcp.core.sandbox import today_dir
+    from gaea_mcp.core.serializer import write_terrain
+    from gaea_mcp.tools.preview import make_preview
+
+    box = today_dir(cfg)
+    doc = new_terrain(g3_cfg)
+    doc["Assets"]["$values"][0]["Terrain"].update(scale.dimensions(8000.0, 400.0))
+    m = add_node(doc, template("Mountain"))
+    ft.export_node(doc, m["Id"], filename="canyon_height", fmt="PNG16", ports="primary")
+    t_path = write_terrain(doc, box / "tiled_prev_v001.terrain", cfg=cfg)
+
+    bdir = box / "builds" / "tiled_prev_v001"
+    (bdir / "Mountain").mkdir(parents=True, exist_ok=True)
+    (bdir / "report.txt").write_text(f"Result: Success\nProject: {t_path}\n", encoding="utf-8")
+    for ty in range(2):
+        for tx in range(2):
+            val = int((0.2 + 0.2 * tx + 0.3 * ty) * 65535)
+            arr = np.full((64, 64), val, dtype=np.uint16)
+            Image.fromarray(arr).save(bdir / "Mountain" / f"canyon_height_Out_y{ty}_x{tx}.png")
+
+    stats_json = json.loads(make_preview("stats", file=str(bdir), detail=True))
+    assert stats_json["tiles"] == [2, 2]
+    assert stats_json["width"] == 128 and stats_json["height"] == 128
+    assert stats_json["scale"]["width_m"] == 8000.0
+
+    tile_stats = json.loads(make_preview("stats", file=str(bdir), detail=True, tile=[1, 0]))
+    assert tile_stats["width"] == 64 and tile_stats["scale"]["width_m"] == 4000.0
+
+    all_files = tiles.discover_image_files(bdir)
+    kept = tiles.filter_files_by_tiles(all_files, tiles_x=[1])
+    assert [p.name for p in kept] == [
+        "canyon_height_Out_y0_x1.png",
+        "canyon_height_Out_y1_x1.png",
+    ]
+
+    entries, wscale, grid, tpx = houdini._classify_build_outputs(bdir, tiles_x=[1])
+    assert grid == (2, 2) and tpx == (64, 64) and wscale.width_m == 8000.0
+    assert [(e["x"], e["y"], e["center_x_m"], e["center_z_m"]) for e in entries] == [
+        (1, 0, 2000.0, -2000.0),
+        (1, 1, 2000.0, 2000.0),
+    ]
+
+
+def test_gaea3_reuses_verified_gui_bakes_and_falls_back_when_missing(
+    tmp_path: Path, g3_cfg, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from gaea_mcp.core import bake
+    from gaea_mcp.core.serializer import write_terrain
+
+    doc = new_terrain(g3_cfg)
+    doc["Id"] = "abcd1234"
+    n = add_node(doc, template("Mountain"))
+    n["StateOverride"] = "Baked"
+    t_path = write_terrain(doc, tmp_path / "baked_v001.terrain", cfg=g3_cfg)
+
+    # Without Cache/Bakes files on disk, valid_bake_dir is None -> keeps --IgnoreCache
+    assert bake.valid_bake_dir(doc, t_path) is None
+
+    bake_folder = tmp_path / "Cache" / "Bakes" / "baked_v001_abcd1234"
+    bake_folder.mkdir(parents=True)
+    (bake_folder / f"{n['Id']}_Out.bin").write_bytes(b"\x00" * 16)
+    (bake_folder / f"{n['Id']}_Out.meta").write_text('{"Resolution":"512"}', encoding="utf-8")
+    assert bake.valid_bake_dir(doc, t_path) == bake_folder
+
+    seen_args: list[list[str]] = []
+    real_cmd = swarm.swarm_command
+
+    def fake_cmd(*args, **kwargs):
+        built_cmd = real_cmd(*args, **kwargs)
+        seen_args.append(built_cmd)
+        b_path = args[2]
+        code = (
+            f"from pathlib import Path; b = Path({str(b_path)!r}); "
+            "(b / 'out.exr').write_bytes(b'exr'); "
+            "(b / 'report.txt').write_text('Result: Success\\nNode failure events: 0\\n')"
+        )
+        return [sys.executable, "-c", code]
+
+    monkeypatch.setattr(swarm, "swarm_command", fake_cmd)
+    mgr = swarm.JobManager(g3_cfg)
+
+    j1 = swarm.Job(id="j-cache", terrain=str(t_path), buildpath=str(tmp_path / "b1"), use_cache=True)
+    mgr.wait(mgr.submit(j1), 20)
+    assert j1.state == "done"
+    assert "--IgnoreCache" not in seen_args[-1]
+    assert Path(seen_args[-1][2]).name == "baked_v001.terrain"
+    assert not (tmp_path / "b1" / swarm.BAKE_RUN_DIR).exists()
+
+    j2 = swarm.Job(id="j-nocache", terrain=str(t_path), buildpath=str(tmp_path / "b2"), use_cache=False)
+    mgr.wait(mgr.submit(j2), 20)
+    assert j2.state == "done"
+    assert "--IgnoreCache" in seen_args[-1]

@@ -40,6 +40,44 @@ def _dir_inventory(folder: Path, read_only: bool) -> dict[str, Any]:
     }
 
 
+def terrain_bake_dir(doc: dict[str, Any], terrain_path: Path | None) -> Path | None:
+    """Gaea 3's per-terrain bake folder: ``<terrain.parent>/Cache/Bakes/<terrain.stem>_<doc['Id']>``."""
+    if terrain_path is None or not is_gaea3(doc):
+        return None
+    doc_id = str(doc.get("Id") or "").strip()
+    if not doc_id:
+        return None
+    return terrain_path.parent / "Cache" / "Bakes" / f"{terrain_path.stem}_{doc_id}"
+
+
+def valid_bake_dir(doc: dict[str, Any], terrain_path: Path | None) -> Path | None:
+    """Return ``terrain_bake_dir`` when at least one node is ``Baked`` and every ``Baked`` node has cache."""
+    bdir = terrain_bake_dir(doc, terrain_path)
+    if bdir is None or not bdir.is_dir() or bdir.is_symlink() or bdir.is_junction():
+        return None
+    baked_ids = [
+        node.get("Id")
+        for node in nodes(doc).values()
+        if node.get("StateOverride") == "Baked" and node.get("Id") is not None
+    ]
+    if not baked_ids:
+        return None
+    for nid in baked_ids:
+        bin_file = bdir / f"{nid}_Out.bin"
+        meta_file = bdir / f"{nid}_Out.meta"
+        try:
+            if (
+                not bin_file.is_file()
+                or not meta_file.is_file()
+                or bin_file.stat().st_size <= 0
+                or meta_file.stat().st_size <= 0
+            ):
+                return None
+        except OSError:
+            return None
+    return bdir
+
+
 def read_bake_state(
     doc: dict[str, Any], terrain_path: Path | None = None, cfg: Config | None = None
 ) -> dict[str, Any]:
@@ -82,6 +120,8 @@ def read_bake_state(
             if child.is_dir() and not child.is_symlink() and child.name.lower() in CACHE_DIR_NAMES:
                 local_caches.append(_dir_inventory(child, read_only=False))
 
+    bdir = terrain_bake_dir(doc, terrain_path)
+    bakes_ready = valid_bake_dir(doc, terrain_path) is not None
     return {
         "gaea_major": 3 if is_gaea3(doc) else 2,
         "build_sizing": {
@@ -101,13 +141,16 @@ def read_bake_state(
         },
         "baked_nodes": baked_nodes,
         "overridden_nodes": overridden_nodes,
+        "bakes_ready_for_swarm": bakes_ready,
+        "terrain_bake_dir": str(bdir) if bdir is not None else None,
         "cache_inventory": {
             "gaea_global_cache": _dir_inventory(cfg.gaea_path / "Data" / "Cache", read_only=True),
             "local_caches": local_caches,
         },
         "swarm_note": (
-            "Swarm 3.0.0.3000 runs headless builds with --IgnoreCache and does not write bake cache "
-            "data to disk; node baking must be performed inside the Gaea GUI."
+            "GUI bakes verified on disk and ready for Swarm reuse (use_cache=true)."
+            if bakes_ready
+            else "Swarm 3.0.0.3000 does not write bake cache data to disk; bake in the Gaea GUI to reuse."
         ),
     }
 
