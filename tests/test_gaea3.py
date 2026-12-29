@@ -1169,3 +1169,109 @@ def test_horizon_diffuses_border_ridge_and_houdini_prefers_final_color(
     Image.fromarray(np.full((32, 32, 3), [50, 120, 180], dtype=np.uint8)).save(bdir / "mesa_color_Out.png")
     entries, _, _, _ = houdini._classify_build_outputs(bdir)
     assert Path(entries[0]["color"]).name == "mesa_color_Out.png"
+
+
+def test_mixer_combine_alternative_and_effect_verifier(tmp_path: Path, g3_cfg) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from gaea_mcp.core import catalog as cat
+    from gaea_mcp.core import graph as g
+    from gaea_mcp.core import mixer, validator
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.core.templates import get_templates
+    from gaea_mcp.tools.catalog import _node_json
+
+    tpls = get_templates()
+    # Non-destructive Combine chain (1 layer and multi-layer)
+    with pytest.raises(GaeaError):
+        mixer.combine_color_chain("c1", [])
+    with pytest.raises(GaeaError):
+        mixer.combine_color_chain("c1", [{"mask_id": "m"}])
+
+    chain = mixer.combine_color_chain(
+        "c1",
+        [
+            {"layer_id": "c2", "mask_id": "m", "blending": 0.8},
+            {"layer_id": "c3", "blending": 0.5, "mode": "Multiply"},
+        ],
+    )
+    assert len(chain["nodes"]) == 2
+    assert chain["output_node"] == "color_blend_2"
+
+    src_type = "Colorize" if "Colorize" in tpls.nodes else "SatMap"
+    spec = {
+        "name": "combine_chain_test",
+        "nodes": [
+            {"id": "m", "type": "Mountain", "params": {"Seed": 1}},
+            {"id": "c1", "type": src_type},
+            {"id": "c2", "type": src_type},
+            {"id": "c3", "type": src_type},
+            *chain["nodes"],
+        ],
+        "edges": [
+            {"from": "m", "to": "c1"},
+            {"from": "m", "to": "c2"},
+            {"from": "m", "to": "c3"},
+            *chain["edges"],
+        ],
+        "exports": [{"node": chain["output_node"], "filename": "Out", "format": "PNG8"}],
+    }
+    doc = g.from_spec(spec, tpls, g3_cfg)
+    issues = validator.validate(doc, g3_cfg, tpls, for_build=True)
+    assert not [i for i in issues if i.level == "error"], issues
+
+    # Verify pixel-diff helper on identical vs changed RGB images
+    base_p = tmp_path / "base.png"
+    same_p = tmp_path / "same.png"
+    diff_p = tmp_path / "diff.png"
+    Image.fromarray(np.full((32, 32, 3), [220, 40, 40], dtype=np.uint8)).save(base_p)
+    Image.fromarray(np.full((32, 32, 3), [220, 40, 40], dtype=np.uint8)).save(same_p)
+    Image.fromarray(np.full((32, 32, 3), [40, 40, 220], dtype=np.uint8)).save(diff_p)
+
+    same_res = mixer.verify_mixer_effect(base_p, same_p)
+    diff_res = mixer.verify_mixer_effect(base_p, diff_p)
+    assert same_res["effective"] is False and same_res["changed_pct"] == 0.0
+    assert diff_res["effective"] is True and diff_res["changed_pct"] == 100.0
+
+    # Validator emits mixer_swarm recommending Combine
+    mx_doc = new_terrain(g3_cfg)
+    mx = add_node(mx_doc, template("Mixer"))
+    g.mark_export(mx_doc, mx["Id"], template("Mixer"), "mx", "PNG8")
+    mx_issues = [i for i in validator.validate(mx_doc, g3_cfg, tpls) if i.code == "mixer_swarm"]
+    assert mx_issues and "Combine" in mx_issues[0].fix
+
+    nodes_cat = cat.get_catalog().nodes
+    if "Mixer" in nodes_cat:
+        assert "swarm_note" in _node_json(nodes_cat["Mixer"])
+
+
+def test_catalog_verifiable_coverage_matrix_and_unmapped_qualification() -> None:
+    from gaea_mcp.core import catalog as cat
+    from gaea_mcp.core import coverage
+    from gaea_mcp.core.templates import get_templates
+    from gaea_mcp.tools.catalog import _coverage
+
+    assert coverage.qualify_unmapped_param("Mesher", "Create UVs")["category"] == "legacy_doc_label"
+    assert coverage.qualify_unmapped_param("Mesher", "Create UVs")["replaced_by"] == "UVMode"
+    assert coverage.qualify_unmapped_param("MathX", "Open Editor")["category"] == "ui_command"
+    assert coverage.qualify_unmapped_param("Trees", "Preview Info")["category"] == "ui_readonly"
+    assert coverage.qualify_unmapped_param("Mountain", "NonExistent")["category"] == "unknown"
+
+    c = cat.get_catalog()
+    tpls = get_templates()
+    report = coverage.build_coverage_report(c, tpls, gaea_major=3)
+    by_name = {e["name"]: e for e in report["nodes"]}
+    if "Mixer" in by_name:
+        assert by_name["Mixer"]["measured_effect"] == "known_swarm_noop"
+    for en in ("CutNoise", "FileSequence", "Pond", "SpectralEmbedder"):
+        if en in by_name and not by_name[en]["has_template"]:
+            assert by_name[en]["build_status"] == "unregistered_in_swarm"
+
+    lines = _coverage(c, tpls, None, None, detail=False)
+    assert 1 <= len(lines) <= 15
+    assert "coverage:" in lines[0] and "params:" in lines[1]
+
+    raw_json = _coverage(c, tpls, "Mixer", None, detail=True)
+    parsed = json.loads(raw_json[0])
+    assert "summary" in parsed and "nodes" in parsed

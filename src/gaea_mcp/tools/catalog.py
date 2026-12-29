@@ -26,7 +26,9 @@ from .common import failed, require_gaea
 
 log = logging.getLogger("gaea_mcp.tools.catalog")
 
-CatalogAction = Literal["list_nodes", "describe_node", "search_examples", "list_presets", "list_modifiers"]
+CatalogAction = Literal[
+    "list_nodes", "describe_node", "search_examples", "list_presets", "list_modifiers", "coverage"
+]
 
 MAX_LINES = 15
 ROWS = MAX_LINES - 2  # header + "more" line
@@ -128,6 +130,10 @@ def _node_json(node: Node) -> dict[str, Any]:
             "fields": MIXER_LAYER_TYPES,
             "blend_modes": BLEND_MODES,
         }
+        out["swarm_note"] = (
+            "On Gaea 3.0.0.3000 Swarm, Mixer returns In unchanged (including Layer1, Layer15, "
+            "and shipped examples). Use Combine (Mode=Blend, Mask=...) for headless RGB blending."
+        )
     if template.name == "Vector":
         from ..core import splines
 
@@ -294,6 +300,51 @@ def _list_presets(name: str | None, detail: bool) -> list[str]:
     return out
 
 
+def _coverage(
+    cat: Catalog,
+    templates: Templates,
+    name: str | None,
+    search: str | None,
+    detail: bool,
+) -> list[str]:
+    from ..core.coverage import build_coverage_report
+
+    report = build_coverage_report(cat, templates, gaea_major=get_config().major)
+    query = name or search
+    if query:
+        key = norm(query)
+        report["nodes"] = [
+            entry
+            for entry in report["nodes"]
+            if key in norm(entry["name"]) or key in norm(entry["saved_type"] or "")
+        ]
+    if detail:
+        return [_json(report)]
+    s = report["summary"]
+    uc = s["unmapped_by_category"]
+    lines = [
+        f"coverage: {s['templated']}/{s['catalog_nodes']} templated, "
+        f"{s['build_verified']} build-verified, {s['known_swarm_noop']} swarm-noop, "
+        f"{s['unavailable']} unavailable",
+        f"params: {s['params_mapped']}/{s['params_total_templated']} mapped "
+        f"(ui_readonly={uc.get('ui_readonly', 0)}, ui_command={uc.get('ui_command', 0)}, "
+        f"legacy_doc_label={uc.get('legacy_doc_label', 0)}, unknown={uc.get('unknown', 0)})",
+    ]
+    unavail = [e["name"] for e in report["nodes"] if not e["has_template"]]
+    noops = [e["name"] for e in report["nodes"] if e["measured_effect"] == "known_swarm_noop"]
+    if unavail:
+        lines.append(_clip(f"unavailable: {', '.join(unavail)}", 400))
+    if noops:
+        lines.append(_clip(f"known swarm no-op: {', '.join(noops)}", 400))
+    if query:
+        for e in report["nodes"][: max(1, MAX_LINES - len(lines))]:
+            lines.append(
+                f"{e['name']}: template={e['has_template']} build={e['build_status']} "
+                f"effect={e['measured_effect']} params={e['mapped_params']}/{e['total_params']}"
+            )
+    return lines[:MAX_LINES]
+
+
 def register(mcp: MCPServer) -> None:
     """Register the ``catalog`` tool and the catalog resources on ``mcp``."""
 
@@ -301,7 +352,10 @@ def register(mcp: MCPServer) -> None:
     def catalog(
         action: Annotated[
             CatalogAction,
-            Field(description="list_nodes | describe_node | search_examples | list_presets | list_modifiers"),
+            Field(
+                description="list_nodes | describe_node | search_examples"
+                " | list_presets | list_modifiers | coverage"
+            ),
         ],
         name: Annotated[
             str | None, Field(max_length=80, description="describe_node: node name; list_presets: preset")
@@ -312,7 +366,7 @@ def register(mcp: MCPServer) -> None:
         limit: Annotated[int | None, Field(ge=1, le=200, description="max items")] = None,
         detail: Annotated[bool, Field(description="full JSON instead of the short text")] = False,
     ) -> str:
-        """Gaea node catalog: list/search nodes, describe a node's params, examples, presets, modifiers."""
+        """Gaea node catalog: list/search nodes, params, examples, presets, modifiers, coverage."""
         log.info("catalog action=%s", action)
         try:
             require_gaea()
@@ -346,6 +400,10 @@ def register(mcp: MCPServer) -> None:
                 out = _search_examples(cat, search, limit)
             elif action == "list_presets":
                 out = _list_presets(name, detail)
+                if detail:
+                    return out[0]
+            elif action == "coverage":
+                out = _coverage(cat, get_templates(), name, search, detail)
                 if detail:
                     return out[0]
             else:

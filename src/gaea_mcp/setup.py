@@ -44,7 +44,7 @@ from .core.serializer import read_terrain
 log = logging.getLogger("gaea_mcp.setup")
 
 FORMAT = 1
-SETUP_VERSION = 6  # 2.6.1: sync Gaea 3 class ports for legacy-example nodes (e.g. Thermal.DebrisHash)
+SETUP_VERSION = 7  # 2.7: qualify unmapped GUI labels across templated Gaea 3 nodes
 UNMAPPED_NAME = "unmapped.json"
 
 # JSON key -> GUI name where the two differ by more than spaces and case.
@@ -778,30 +778,44 @@ def apply_g3_schema(
 
 def _g3_coverage(nodes: dict, catalog: Catalog, unmapped: dict) -> None:
     """Count catalog entries once, even when saved names differ or a class is undocumented."""
+    from .core.coverage import qualify_unmapped_param
+
     matched = {gui: gui if gui in nodes else G3_ALIASES.get(gui) for gui in catalog.nodes}
-    matched = {gui: name for gui, name in matched.items() if name in nodes}
-    unmapped["nodes_without_template"] = sorted(catalog.nodes.keys() - matched.keys())
-    unmapped["nodes_not_in_nodes_json"] = sorted(nodes.keys() - set(matched.values()))
-    unmapped["aliases"] = {gui: name for gui, name in matched.items() if name != gui}
+    matched_str: dict[str, str] = {
+        gui: name for gui, name in matched.items() if isinstance(name, str) and name in nodes
+    }
+    unmapped["nodes_without_template"] = sorted(catalog.nodes.keys() - matched_str.keys())
+    unmapped["nodes_not_in_nodes_json"] = sorted(nodes.keys() - set(matched_str.values()))
+    unmapped["aliases"] = {gui: name for gui, name in matched_str.items() if name != gui}
     without_gui = {}
+    gui_qualified: dict[str, dict[str, dict[str, str]]] = {}
+    unknown_gui = 0
     mapped = total = ranges = 0
-    for gui, name in matched.items():
+    for gui, name in matched_str.items():
         facts = nodes[name]["params"]
         keys = {norm(k) for k in facts} | {norm(p.get("gui") or "") for p in facts.values()}
         labels = {norm(p.name) for p in catalog.nodes[gui].params}
         extra = [k for k, p in facts.items() if {norm(k), norm(p.get("gui") or "")}.isdisjoint(labels)]
         if extra:
             without_gui[name] = extra
+        for p in catalog.nodes[gui].params:
+            if norm(p.name) not in keys:
+                qual = qualify_unmapped_param(name, p.name)
+                gui_qualified.setdefault(name, {})[p.name] = qual
+                if qual["category"] == "unknown":
+                    unknown_gui += 1
         total += len(catalog.nodes[gui].params)
         mapped += sum(norm(p.name) in keys for p in catalog.nodes[gui].params)
         ranges += sum("range" in p for p in facts.values())
     unmapped["keys_without_gui"] = without_gui
+    unmapped["gui_unmapped_qualified"] = gui_qualified
     unmapped["coverage"].update(
         json_keys_without_gui_name=sum(map(len, without_gui.values())),
-        node_types_with_template=len(matched),
+        node_types_with_template=len(matched_str),
         gui_params_with_key=mapped,
         gui_params_of_templated_nodes=total,
         numeric_ranges=ranges,
+        unknown_gui_params=unknown_gui,
     )
 
 
