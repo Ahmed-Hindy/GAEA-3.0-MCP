@@ -9,15 +9,43 @@ Layer15, and QuadSpinner's own shipped example). This module provides:
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from . import imaging
+from .catalog import norm
 from .errors import GaeaError
 
 MIXER_SWARM_BUG_VERSION = "3.0.0.3000"
+COMBINE_BLEND_MODES: tuple[str, ...] = (
+    "Blend",
+    "Add",
+    "Screen",
+    "Subtract",
+    "Difference",
+    "Multiply",
+    "Divide",
+    "Divide2",
+    "Max",
+    "Min",
+    "Hypotenuse",
+    "Overlay",
+    "Power",
+    "Exclusion",
+    "Dodge",
+    "Burn",
+    "SoftLight",
+    "HardLight",
+    "PinLight",
+    "GrainMerge",
+    "GrainExtract",
+    "Reflect",
+    "Glow",
+    "Phoenix",
+)
 
 
 def verify_mixer_effect(
@@ -93,8 +121,31 @@ def combine_color_chain(
                 "provide a node id in 'layer_id' for each layer",
             )
         node_id = f"{id_prefix}_{idx}"
-        ratio = float(layer.get("blending", 1.0))
-        mode = str(layer.get("mode", "Blend"))
+        raw_blend = layer.get("blending", 1.0)
+        if (
+            isinstance(raw_blend, bool)
+            or not isinstance(raw_blend, int | float)
+            or not math.isfinite(float(raw_blend))
+            or not (0.0 <= float(raw_blend) <= 1.0)
+        ):
+            raise GaeaError(
+                "bad_mixer_layers",
+                f"layers[{idx - 1}].blending must be a finite number in 0..1, got {raw_blend!r}",
+                "pass a float between 0.0 and 1.0",
+            )
+        ratio = float(raw_blend)
+        raw_mode = layer.get("mode", "Blend")
+        mode = (
+            next((m for m in COMBINE_BLEND_MODES if norm(m) == norm(raw_mode)), None)
+            if isinstance(raw_mode, str)
+            else None
+        )
+        if mode is None:
+            raise GaeaError(
+                "bad_mixer_layers",
+                f"layers[{idx - 1}].mode {raw_mode!r} is not a valid Combine mode",
+                "use one of: " + ", ".join(COMBINE_BLEND_MODES),
+            )
         nodes.append(
             {
                 "id": node_id,

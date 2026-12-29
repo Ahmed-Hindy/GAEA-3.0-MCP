@@ -1188,6 +1188,16 @@ def test_mixer_combine_alternative_and_effect_verifier(tmp_path: Path, g3_cfg) -
         mixer.combine_color_chain("c1", [])
     with pytest.raises(GaeaError):
         mixer.combine_color_chain("c1", [{"mask_id": "m"}])
+    for bad_layer in (
+        {"layer_id": "c2", "mode": "NotAMode"},
+        {"layer_id": "c2", "blending": float("nan")},
+        {"layer_id": "c2", "blending": "half"},
+        {"layer_id": "c2", "blending": 1.5},
+        {"layer_id": "c2", "blending": True},
+    ):
+        with pytest.raises(GaeaError) as exc_info:
+            mixer.combine_color_chain("c1", [bad_layer])
+        assert exc_info.value.code == "bad_mixer_layers"
 
     chain = mixer.combine_color_chain(
         "c1",
