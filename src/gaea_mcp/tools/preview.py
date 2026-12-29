@@ -27,10 +27,11 @@ from mcp.server.mcpserver import Image, MCPServer
 from pydantic import Field
 
 from ..config import Config, get_config
+from ..core import blender, geocam, imaging, render3d
 from ..core import feedback as fb
-from ..core import imaging, render3d
 from ..core import scale as sc
 from ..core.errors import GaeaError
+from ..core.images import read_sidecar
 from ..core.sandbox import previews_dir
 from ..core.serializer import read_terrain
 from ..core.swarm import ACTIVE, get_manager
@@ -380,6 +381,7 @@ def _render3d(
     camera: render3d.Camera,
     sun: render3d.Sun,
     exaggeration: float,
+    gps_info: dict[str, Any] | None = None,
 ) -> list[Any]:
     colors, name, rows = _drape(build, height, drape, masks)
     shape = (size, round(size * 0.625))
@@ -397,6 +399,15 @@ def _render3d(
         f"{place}; eye at {eye[0]:g} m east, {eye[1]:g} m north, {eye[2]:g} m up",
         f"scale: {height.scale.text()}",
         f"vertical exaggeration x{exaggeration:g}" if exaggeration != 1.0 else "",
+        (
+            f"gps camera: EPSG:{gps_info['epsg']} ({gps_info['easting']:g}, {gps_info['northing']:g}) -> "
+            f"houdini (tx={gps_info['houdini']['tx']:g}, tz={gps_info['houdini']['tz']:g}, "
+            f"ry={gps_info['houdini']['ry_deg']:g}); "
+            f"blender (x={gps_info['blender']['x_m']:g}, y={gps_info['blender']['y_m']:g}, "
+            f"rot_z={gps_info['blender']['rot_z_deg']:g})"
+        )
+        if gps_info is not None
+        else "",
         *(_mask_line(r) for r in rows),
         *lines,
         "warning: the terrain fills little of the picture: move the camera"
@@ -574,6 +585,7 @@ def make_preview(
     exaggeration: float = 1.0,
     width_m: float | None = None,
     relief_m: float | None = None,
+    gps: list[float] | None = None,
 ) -> Any:
     cfg = get_config()
     if action == "compare":
@@ -581,10 +593,66 @@ def make_preview(
         need(others, "others (the builds to compare it with)", action)
     if sun is not None and (len(sun) != 2 or not 0.0 <= sun[0] <= 360.0 or not 3.0 <= sun[1] <= 90.0):
         raise GaeaError("bad_sun", f"sun {sun}", "sun=[azimuth 0..360, altitude 3..90]")
+    if gps is not None and action != "render3d":
+        raise GaeaError(
+            "bad_arguments",
+            f"gps is only supported with action='render3d' (got action={action!r})",
+            "pass action='render3d' when using gps=[lat, lon]",
+        )
+    if gps is not None and eye is not None:
+        raise GaeaError(
+            "bad_arguments",
+            "Cannot combine gps with eye; pass either gps=[lat, lon] or eye=[x, y]",
+            "omit eye when using gps",
+        )
+    if gps is not None and target is not None:
+        raise GaeaError(
+            "bad_arguments",
+            "Cannot combine gps with target; pass either gps=[lat, lon] with azimuth or target=[x, y]",
+            "omit target when using gps",
+        )
     light = render3d.Sun(*sun) if sun else render3d.Sun()
     middle = _pair(target, "target") or (0.5, 0.5)
-    camera = render3d.Camera(azimuth, elevation, zoom, middle, _pair(eye, "eye"), eye_height_m)
     build = open_build(job, file)
+    eye_pair = _pair(eye, "eye")
+    gps_info: dict[str, Any] | None = None
+    if gps is not None:
+        if len(gps) != 2:
+            raise GaeaError("bad_gps", f"gps {gps}", "pass gps=[lat, lon]")
+        probe = build.pick(output)
+        source_dem = sc.input_of_build(probe.parent)
+        meta = (read_sidecar(source_dem) if source_dem else None) or {}
+        if meta.get("has_rotation"):
+            raise GaeaError(
+                "rotated_raster",
+                "Cannot place GPS camera on a rotated GeoTIFF raster",
+                "north-up reproject the DEM before importing",
+            )
+        origin_meta = blender._origin(probe.parent, sc.for_output(probe, width_m, relief_m))
+        if "epsg" not in origin_meta:
+            raise GaeaError(
+                "no_georef",
+                "Build has no projected GeoTIFF sidecar for GPS camera placement",
+                "run images(action='prepare', kind='dem') on a projected GeoTIFF first",
+            )
+        w_px, h_px = meta["raster_px"]
+        spacing = meta["pixel_spacing"]
+        dem_width_m = float(meta.get("auto_width_m") or (w_px * abs(float(spacing[0]))))
+        # images prepare kind=dem crops rectangular DEMs to a centered square of auto_width_m.
+        dem_height_m = dem_width_m if meta.get("auto_width_m") else float(h_px * abs(float(spacing[1])))
+        origin_meta["width_m"] = dem_width_m
+        origin_meta["height_m"] = dem_height_m
+        gps_info = geocam.gps_to_scene_camera(gps[0], gps[1], azimuth, origin_meta, eye_height_m)
+        if not gps_info["inside_tile"]:
+            raise GaeaError(
+                "gps_outside_tile",
+                f"GPS ({gps[0]}, {gps[1]}) maps to u={gps_info['eye'][0]:.3f}, "
+                f"v={gps_info['eye'][1]:.3f}, which is outside this DEM tile",
+                "check the coordinates or import a tile covering that location",
+            )
+        eye_pair = (float(gps_info["eye"][0]), float(gps_info["eye"][1]))
+        middle = (float(gps_info["target"][0]), float(gps_info["target"][1]))
+    camera = render3d.Camera(azimuth, elevation, zoom, middle, eye_pair, eye_height_m)
     if action == "stats":
         return _stats(build, output, detail, width_m, relief_m)
     if action == "image":
@@ -604,7 +672,7 @@ def make_preview(
         return _overlay(cfg, build, height, masks, size, png)
     if action == "sheet":
         return _sheet(cfg, build, height, masks, size, png, camera, light)
-    return _render3d(cfg, build, height, size, png, drape, masks, camera, light, exaggeration)
+    return _render3d(cfg, build, height, size, png, drape, masks, camera, light, exaggeration, gps_info)
 
 
 def register(mcp: MCPServer) -> None:
@@ -674,13 +742,21 @@ def register(mcp: MCPServer) -> None:
             float | None, Field(gt=0, description="terrain width if the build does not know it (+ relief_m)")
         ] = None,
         relief_m: Annotated[float | None, Field(gt=0, description="metres between height 0 and 1")] = None,
+        gps: Annotated[
+            list[float] | None,
+            Field(
+                min_length=2,
+                max_length=2,
+                description="render3d: place camera at WGS84 [lat, lon] using DEM georeference",
+            ),
+        ] = None,
     ) -> list[Any] | str:
         """See a build: image, render3d (perspective), overlay (masks on relief), sheet (4 views), compare (before/after, sweeps), or stats (numbers)."""  # noqa: E501
 
         def work() -> Any:
             return make_preview(
                 action, job, file, output, size, png, mode, detail, masks, others, drape, azimuth, elevation,
-                zoom, target, eye, eye_height_m, sun, exaggeration, width_m, relief_m,
+                zoom, target, eye, eye_height_m, sun, exaggeration, width_m, relief_m, gps,
             )  # fmt: skip
 
         log.info("preview action=%s", action)
