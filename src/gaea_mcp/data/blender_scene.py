@@ -212,6 +212,26 @@ def build(spec):
             ter[key] = value
     if spec.get("river"):
         river(spec["river"], s.collection)
+    if spec.get("horizon") and "horizon" in images:
+        hspec = spec["horizon"]
+        hme = bpy.data.meshes.new("Horizon")
+        hob = bpy.data.objects.new("Horizon", hme)
+        s.collection.objects.link(hob)
+        hmod = hob.modifiers.new("Heightfield", "NODES")
+        hmod.node_group = mod.node_group
+        for hname, hval in (
+            ("Height", images["horizon"]),
+            ("Width", float(hspec["size_m"])),
+            ("Relief", float(hspec["relief_m"])),
+            ("Vertices", 256),
+            ("Material", values["Material"]),
+        ):
+            set_input(hmod, hname, hval)
+        hob.location = (
+            float(hspec["center_x_m"]),
+            -float(hspec["center_z_m"]),
+            float(hspec["base_altitude_m"]) - float(spec["origin"].get("base_altitude_m") or 0.0),
+        )
     # one sun for the lamp and the sky
     azimuth, elevation = (math.radians(v) for v in spec["sun"])
     lamp = bpy.data.objects.new("Sun", bpy.data.lights.new("Sun", "SUN"))

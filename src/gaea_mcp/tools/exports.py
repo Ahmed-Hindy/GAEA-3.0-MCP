@@ -19,7 +19,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from ..config import Config, get_config
-from ..core import blender, formats, houdini, lookdev, views
+from ..core import blender, formats, houdini, lookdev, unreal, views
 from ..core import features as ft
 from ..core import graph as g
 from ..core import housekeeping as hk
@@ -39,6 +39,7 @@ ExportsAction = Literal[
     "apply_preset",
     "to_blender",
     "to_houdini",
+    "to_unreal",
     "lookdev",
 ]
 Preset = Literal["unreal", "unity", "blender", "houdini"]
@@ -344,6 +345,7 @@ def to_houdini(
     tiles_y: list[int] | None = None,
     copy_maps: bool = False,
     houdini_version: str | None = None,
+    horizon_file: str | None = None,
     detail: bool = False,
 ) -> str:
     """Assemble a single or tiled build into a verified Houdini SOP HeightField + Solaris USD scene."""
@@ -362,6 +364,7 @@ def to_houdini(
         tiles_y=tiles_y,
         copy_maps=copy_maps,
         houdini_version=houdini_version,
+        horizon_file=horizon_file,
         cfg=cfg,
     )
     if detail:
@@ -391,6 +394,7 @@ def to_blender(
     river: bool = True,
     sun: list[float] | None = None,
     vertices: int | None = None,
+    horizon_file: str | None = None,
     detail: bool = False,
 ) -> str:
     """A build as a Blender scene; the saved file is opened again and measured."""
@@ -400,7 +404,14 @@ def to_blender(
     folder = target_dir(save_to, cfg) / f"{label}_blender"
     check_write_folder(folder, cfg)
     made = blender.make_scene(
-        build, folder, label, river, (sun[0], sun[1]) if sun else (161.0, 55.0), vertices, cfg=cfg
+        build,
+        folder,
+        label,
+        river,
+        (sun[0], sun[1]) if sun else (161.0, 55.0),
+        vertices,
+        horizon_file=horizon_file,
+        cfg=cfg,
     )
     if detail:
         return to_json(made)
@@ -426,6 +437,54 @@ def to_blender(
             f"warning: these checks failed: {', '.join(failed)}" if failed else "all checks passed",
             f"picture: {made['preview']}" if made["preview"] else "",
             *(f"note: {note}" for note in made["notes"]),
+        ]
+    )
+
+
+def to_unreal(
+    file: str,
+    save_to: str | None = None,
+    name: str | None = None,
+    ue_size: int | None = None,
+    tiles_x: list[int] | None = None,
+    tiles_y: list[int] | None = None,
+    ue_tiled: bool = False,
+    detail: bool = False,
+) -> str:
+    """Export a Gaea build as a verified UE5 Landscape package (single or World Partition tiled)."""
+    cfg = get_config()
+    build = _build_of(file, cfg)
+    label = clean_name(name or build.name)
+    folder = target_dir(save_to, cfg) / f"{label}_unreal"
+    check_write_folder(folder, cfg)
+    made = unreal.export_unreal(
+        build,
+        folder,
+        label,
+        ue_size=ue_size,
+        tiles_x=tiles_x,
+        tiles_y=tiles_y,
+        ue_tiled=ue_tiled,
+        cfg=cfg,
+    )
+    if detail:
+        return to_json(made)
+    bad = [k for k, ok in made["checks"].items() if not ok]
+    if made["mode"] == "world_partition_tiled":
+        return reply(
+            [
+                f"unreal meta: {made['meta_file']} (World Partition, {made['exported_tiles']} tiles)",
+                f"ue_size: {made['ue_size']} per tile, scale_cm: {made['scale_cm']}",
+                f"seams: median {made['seam_median_m']:g} m, max {made['seam_max_m']:g} m",
+                f"checks: {'PASS' if not bad else 'WARN (' + ', '.join(bad) + ')'}",
+            ]
+        )
+    return reply(
+        [
+            f"unreal meta: {made['meta_file']} (single Landscape)",
+            f"height: {made['r16']} (+ .png), ue_size: {made['ue_size']}, scale_cm: {made['scale_cm']}",
+            f"normal: {made['macro_normal']}, max_delta_m: {made['max_delta_m']:g}",
+            f"checks: {'PASS' if not bad else 'WARN (' + ', '.join(bad) + ')'}",
         ]
     )
 
@@ -533,14 +592,14 @@ def register(mcp: MCPServer) -> None:
             ExportsAction,
             Field(
                 description="list | mark_node | mark_port | add_export_node | apply_preset"
-                " | to_blender | to_houdini | lookdev"
+                " | to_blender | to_houdini | to_unreal | lookdev"
             ),
         ],
         file: Annotated[
             str,
             Field(
                 max_length=260,
-                description="terrain name or path; to_blender / to_houdini: also a job id or build folder",
+                description="terrain name or path; to_blender / to_houdini / to_unreal: also job/build",
             ),
         ],
         node: Annotated[int | str | None, Field(description="node id or name")] = None,
@@ -616,6 +675,20 @@ def register(mcp: MCPServer) -> None:
         houdini_version: Annotated[
             str | None, Field(max_length=20, description="to_houdini: e.g. '21.0' to target Houdini 21.0")
         ] = None,
+        ue_size: Annotated[
+            int | None,
+            Field(description="to_unreal: UE5 Landscape size (127, 253, 505, 1009, 2017, 4033, 8129)"),
+        ] = None,
+        ue_tiled: Annotated[
+            bool, Field(description="to_unreal: export per-tile World Partition heightmaps and transforms")
+        ] = False,
+        horizon_file: Annotated[
+            str | None,
+            Field(
+                max_length=260,
+                description="to_houdini / to_blender: 'auto' or path to outer horizon heightmap/build",
+            ),
+        ] = None,
         lighting: Annotated[
             Literal["golden_grazing", "neutral_overcast"],
             Field(description="lookdev: Solaris lighting rig variant"),
@@ -631,18 +704,36 @@ def register(mcp: MCPServer) -> None:
         ] = None,
         detail: Annotated[bool, Field(description="JSON result")] = False,
     ) -> str:
-        """What a build writes: list, mark nodes/ports, Export nodes, presets, Blender/Houdini/lookdev."""
+        """What a build writes: list, mark nodes/ports, presets, Blender/Houdini/Unreal/lookdev."""
         if action == "to_blender":
             return guard(
-                "exports", action, lambda: to_blender(file, save_to, name, river, sun, vertices, detail)
+                "exports",
+                action,
+                lambda: to_blender(file, save_to, name, river, sun, vertices, horizon_file, detail),
             )
         if action == "to_houdini":
             return guard(
                 "exports",
                 action,
                 lambda: to_houdini(
-                    file, save_to, name, usd, mesh_lod, tiles_x, tiles_y, copy_maps, houdini_version, detail
+                    file,
+                    save_to,
+                    name,
+                    usd,
+                    mesh_lod,
+                    tiles_x,
+                    tiles_y,
+                    copy_maps,
+                    houdini_version,
+                    horizon_file,
+                    detail,
                 ),
+            )
+        if action == "to_unreal":
+            return guard(
+                "exports",
+                action,
+                lambda: to_unreal(file, save_to, name, ue_size, tiles_x, tiles_y, ue_tiled, detail),
             )
         if action == "lookdev":
             return guard(

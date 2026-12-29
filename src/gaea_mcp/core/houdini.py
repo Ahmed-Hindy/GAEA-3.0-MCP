@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import Config, get_config
-from . import imaging, tiles
+from . import horizon, imaging, tiles
 from . import scale as sc
 from .errors import GaeaError
 from .housekeeping import build_files
@@ -215,6 +215,49 @@ def _run_hython(hython: Path, mode: str, spec_path: Path, out_path: Path) -> dic
     return json.loads(out_path.read_text(encoding="utf-8"))
 
 
+def _build_hero_height_mosaic(
+    entries: list[dict[str, Any]],
+    kept_xs: list[int],
+    kept_ys: list[int],
+    sample_res: int = 256,
+) -> tuple[Any, tuple[float, float, float, float]]:
+    """Assemble a coarse 0..1 hero height mosaic and compute world-space ``(x_min, x_max, z_min, z_max)``."""
+    import numpy as np
+
+    min_x, max_x = min(kept_xs), max(kept_xs)
+    min_y, max_y = min(kept_ys), max(kept_ys)
+    cols = max_x - min_x + 1
+    rows = max_y - min_y + 1
+    tile_px = max(32, sample_res // max(cols, rows))
+    mosaic = np.zeros((rows * tile_px, cols * tile_px), dtype=np.float32)
+
+    tile_w_m = 0.0
+    xs_m: list[float] = []
+    zs_m: list[float] = []
+    for entry in entries:
+        tx_i, ty_i = int(entry["x"]), int(entry["y"])
+        xs_m.append(float(entry["center_x_m"]))
+        zs_m.append(float(entry["center_z_m"]))
+        loaded = imaging.load_image(entry["height"])
+        arr = loaded.data if loaded.data.ndim == 2 else loaded.data.mean(axis=2)
+        small = horizon._resample_f32(arr, tile_px)  # noqa: SLF001
+        r0 = (ty_i - min_y) * tile_px
+        c0 = (tx_i - min_x) * tile_px
+        mosaic[r0 : r0 + tile_px, c0 : c0 + tile_px] = small
+
+    if len(set(xs_m)) > 1:
+        tile_w_m = (max(xs_m) - min(xs_m)) / (cols - 1)
+    elif len(set(zs_m)) > 1:
+        tile_w_m = (max(zs_m) - min(zs_m)) / (rows - 1)
+    bounds = (
+        min(xs_m) - tile_w_m * 0.5,
+        max(xs_m) + tile_w_m * 0.5,
+        min(zs_m) - tile_w_m * 0.5,
+        max(zs_m) + tile_w_m * 0.5,
+    )
+    return mosaic, bounds
+
+
 def make_scene(
     build: Path,
     folder: Path,
@@ -225,6 +268,7 @@ def make_scene(
     tiles_y: list[int] | None = None,
     copy_maps: bool = False,
     houdini_version: str | None = None,
+    horizon_file: str | None = None,
     cfg: Config | None = None,
 ) -> dict[str, Any]:
     """Build a Houdini SOP HeightField + Solaris USD scene from ``build`` and verify it in ``hython``."""
@@ -265,6 +309,23 @@ def make_scene(
                 entry["color"] = stage_map(entry["color"])
             entry["masks"] = {k: stage_map(v) for k, v in entry["masks"].items()}
 
+    horizon_info: dict[str, Any] | None = None
+    if horizon_file:
+        hero_mosaic, _ = _build_hero_height_mosaic(entries, kept_xs, kept_ys)
+        cx_min = min(float(e["center_x_m"]) for e in entries) - tile_w_m * 0.5
+        cx_max = max(float(e["center_x_m"]) for e in entries) + tile_w_m * 0.5
+        cz_min = min(float(e["center_z_m"]) for e in entries) - tile_w_m * 0.5
+        cz_max = max(float(e["center_z_m"]) for e in entries) + tile_w_m * 0.5
+        horizon_info = horizon.prepare_horizon(
+            hero_mosaic,
+            (cx_min, cx_max, cz_min, cz_max),
+            world_scale.relief_m,
+            world_scale.base_m or 0.0,
+            folder,
+            name,
+            horizon_source=horizon_file,
+        )
+
     spec = {
         "name": name,
         "output_dir": str(folder.resolve()),
@@ -275,6 +336,7 @@ def make_scene(
         "mesh_lod": lod,
         "write_usd": usd,
         "tiles": entries,
+        "horizon": horizon_info,
     }
     spec_file = folder / ".houdini_spec.json"
     out_file = folder / ".houdini_result.json"
@@ -293,26 +355,34 @@ def make_scene(
     mesh = verified["mesh"]
     contiguous_x = len(kept_xs) == max(kept_xs) - min(kept_xs) + 1
     contiguous_y = len(kept_ys) == max(kept_ys) - min(kept_ys) + 1
+    span_x_measured = float(verified["hf_span_x_m"]) if horizon_info else float(mesh["span_x_m"])
+    span_z_measured = float(verified["hf_span_z_m"]) if horizon_info else float(mesh["span_z_m"])
     checks = {
         "height_layer_present": "height" in verified["layers"],
         "span_x_matches_m": (
-            abs(mesh["span_x_m"] - expected_span_x_m) <= expected_span_x_m * SPAN_TOLERANCE_PCT
+            abs(span_x_measured - expected_span_x_m) <= expected_span_x_m * SPAN_TOLERANCE_PCT
             if contiguous_x
             else True
         ),
         "span_z_matches_m": (
-            abs(mesh["span_z_m"] - expected_span_z_m) <= expected_span_z_m * SPAN_TOLERANCE_PCT
+            abs(span_z_measured - expected_span_z_m) <= expected_span_z_m * SPAN_TOLERANCE_PCT
             if contiguous_y
             else True
         ),
-        "relief_within_scale_m": 0.0 <= mesh["span_y_m"] <= world_scale.relief_m * 1.01,
+        "relief_within_scale_m": 0.0 <= mesh["span_y_m"] <= (
+            horizon_info["relief_m"] * 1.05 if horizon_info else world_scale.relief_m * 1.01
+        ),
     }
+    if horizon_info:
+        checks["horizon_seam_under_5m"] = bool(horizon_info["seam_under_5m"])
     if usd:
         uinfo = verified.get("usd") or {}
         checks["usd_written"] = bool(uinfo.get("bytes", 0) > 0)
         checks["usd_meters_per_unit"] = uinfo.get("meters_per_unit") == 1.0
         checks["usd_up_axis_y"] = uinfo.get("up_axis") == "Y"
         checks["usd_materials_bound"] = int(uinfo.get("materials", 0)) >= 1
+        if horizon_info:
+            checks["usd_has_horizon"] = bool(uinfo.get("has_horizon"))
 
     return {
         "hip_file": built["hip_file"],
@@ -331,6 +401,7 @@ def make_scene(
             "base_altitude_m": world_scale.base_m or 0.0,
             "source": world_scale.source,
         },
+        "horizon": horizon_info,
         "layers": verified["layers"],
         "mesh": mesh,
         "usd": verified.get("usd"),

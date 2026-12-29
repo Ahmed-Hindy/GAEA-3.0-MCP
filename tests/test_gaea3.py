@@ -941,3 +941,116 @@ def test_construction_dynamic_ports_placements_and_spec_roundtrip(g3_cfg) -> Non
     nodes_cat = cat.get_catalog().nodes
     if "Construction" in nodes_cat:
         assert "placements" in _node_json(nodes_cat["Construction"])
+
+
+def test_unreal_exporter_single_and_tiled_world_partition_checks(tmp_path: Path, cfg, g3_cfg) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from gaea_mcp.core import features as ft
+    from gaea_mcp.core import scale, unreal
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.core.sandbox import today_dir
+    from gaea_mcp.core.serializer import write_terrain
+
+    box = today_dir(cfg)
+    doc = new_terrain(g3_cfg)
+    doc["Assets"]["$values"][0]["Terrain"].update(scale.dimensions(8000.0, 512.0))
+    m = add_node(doc, template("Mountain"))
+    ft.export_node(doc, m["Id"], filename="canyon_height", fmt="PNG16", ports="primary")
+    t_path = write_terrain(doc, box / "ue_test_v001.terrain", cfg=cfg)
+
+    bdir = box / "builds" / "ue_test_v001"
+    (bdir / "Mountain").mkdir(parents=True, exist_ok=True)
+    (bdir / "report.txt").write_text(f"Result: Success\nProject: {t_path}\n", encoding="utf-8")
+
+    # Continuous 2x2 height ramp so adjacent tile seams match
+    ys = np.linspace(0.1, 0.9, 128, dtype=np.float32)
+    xs = np.linspace(0.1, 0.9, 128, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+    full_h = 0.5 * gx + 0.5 * gy
+    for ty in range(2):
+        for tx in range(2):
+            sub_h = full_h[ty * 64 : (ty + 1) * 64, tx * 64 : (tx + 1) * 64]
+            # Repeat shared border edge so seam delta is 0
+            u16 = np.round(sub_h * 65535.0).astype(np.uint16)
+            Image.fromarray(u16).save(bdir / "Mountain" / f"canyon_height_Out_y{ty}_x{tx}.png")
+            flow_u8 = np.clip(np.round((sub_h * 0.8) * 255.0), 0, 255).astype(np.uint8)
+            Image.fromarray(flow_u8).save(bdir / "Mountain" / f"canyon_flow_Out_y{ty}_x{tx}.png")
+
+    # Non-square subset rejected in single mode
+    with pytest.raises(GaeaError) as exc_info:
+        unreal.export_unreal(bdir, tmp_path / "ue_bad", "canyon", tiles_x=[0], ue_tiled=False, cfg=cfg)
+    assert exc_info.value.code == "non_square_tiles"
+
+    # Single stitched mode (2x2 -> 127)
+    res_single = unreal.export_unreal(
+        bdir, tmp_path / "ue_single", "canyon", ue_size=127, ue_tiled=False, cfg=cfg
+    )
+    assert res_single["mode"] == "single"
+    assert res_single["ue_size"] == 127
+    assert Path(res_single["meta_file"]).is_file()
+    assert Path(res_single["r16"]).is_file()
+    assert Path(res_single["png"]).is_file()
+    assert Path(res_single["macro_normal"]).is_file()
+    assert "MasksA" in res_single["masks"]["packed"]
+    assert all(res_single["checks"].values()), res_single["checks"]
+
+    # World Partition tiled mode
+    res_wp = unreal.export_unreal(
+        bdir, tmp_path / "ue_wp", "canyon", ue_size=127, ue_tiled=True, cfg=cfg
+    )
+    assert res_wp["mode"] == "world_partition_tiled"
+    assert res_wp["exported_tiles"] == 4
+    assert res_wp["checks"]["png_eq_r16"] is True
+    assert res_wp["checks"]["height_delta_ok"] is True
+
+
+def test_horizon_skirt_auto_and_external_file_seam_under_5m(tmp_path: Path) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from gaea_mcp.core import horizon
+
+    ys = np.linspace(0.2, 0.8, 128, dtype=np.float32)
+    xs = np.linspace(0.2, 0.8, 128, dtype=np.float32)
+    gx, gy = np.meshgrid(xs, ys)
+    hero = 0.5 + 0.25 * np.sin(gx * np.pi) * np.cos(gy * np.pi)
+    hero = hero.astype(np.float32)
+
+    # Auto mode
+    auto_info = horizon.prepare_horizon(
+        hero,
+        (-1000.0, 1000.0, -1000.0, 1000.0),
+        400.0,
+        100.0,
+        tmp_path / "hor_auto",
+        "canyon",
+        horizon_source="auto",
+        horizon_res=128,
+    )
+    assert auto_info["mode"] == "auto"
+    assert auto_info["size_m"] == 6000.0
+    assert Path(auto_info["height_file"]).is_file()
+    assert auto_info["seam_under_5m"] is True
+    assert auto_info["seam_median_m"] < 5.0
+
+    # External file mode (intentionally offset raw outer heightfield)
+    ext_arr = np.full((128, 128), 0.15, dtype=np.float32)
+    ext_path = tmp_path / "outer.png"
+    Image.fromarray(np.round(ext_arr * 65535.0).astype(np.uint16)).save(ext_path)
+
+    ext_info = horizon.prepare_horizon(
+        hero,
+        (-1000.0, 1000.0, -1000.0, 1000.0),
+        400.0,
+        100.0,
+        tmp_path / "hor_ext",
+        "canyon",
+        horizon_source=str(ext_path),
+        horizon_res=128,
+    )
+    assert ext_info["mode"] == "external"
+    assert ext_info["raw_seam_median_m"] > 20.0
+    assert ext_info["seam_under_5m"] is True
+    assert ext_info["seam_median_m"] < 5.0
