@@ -55,9 +55,9 @@ def _cache_key(exe: Path) -> tuple[str, int]:
 def _kill_pid(pid: int) -> None:
     try:
         parent = psutil.Process(pid)
+        procs = parent.children(recursive=True) + [parent]
     except psutil.NoSuchProcess:
         return
-    procs = parent.children(recursive=True) + [parent]
     for proc in procs:
         try:
             proc.kill()
