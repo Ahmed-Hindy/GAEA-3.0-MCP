@@ -141,6 +141,13 @@ def coerce_spline2d(value: Any, owner: str = "Vector.Spline") -> tuple[dict[str,
     raw_points: Any
     if isinstance(value, Mapping) and "x" not in {norm(str(k)) for k in value}:
         by_norm = {norm(str(k)): v for k, v in value.items()}
+        unknown = [k for k in by_norm if k not in {"points", "closed", "interpolation"}]
+        if unknown:
+            raise GaeaError(
+                "unknown_param",
+                f"{owner} has unknown key(s): {', '.join(sorted(unknown))}",
+                "allowed keys: points, closed, interpolation",
+            )
         if "points" not in by_norm:
             raise GaeaError(
                 "bad_value",
