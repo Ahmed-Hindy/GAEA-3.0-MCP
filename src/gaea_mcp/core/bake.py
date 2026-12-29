@@ -24,7 +24,7 @@ from .housekeeping import tree_size
 from .skeleton import asset, is_gaea3, nodes
 
 BAKE_RESOLUTIONS = (512, 1024, 2048, 4096, 8192, 16384)
-CACHE_DIR_NAMES = frozenset({"cache", ".cache", ".gaea_cache", "bakecache"})
+CACHE_DIR_NAMES = frozenset({"cache", ".cache", ".gaea_cache", "bakecache", ".buildartifacts"})
 
 
 def _dir_inventory(folder: Path, read_only: bool) -> dict[str, Any]:

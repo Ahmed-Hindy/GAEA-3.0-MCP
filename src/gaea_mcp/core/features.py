@@ -519,25 +519,38 @@ def bind(
 # -- build settings --------------------------------------------------------------------------------
 
 
+ORGANIZE_FILES = ("NodeSubFolder", "None")  # NodeSubFolder: every saved file; None: Swarm loads it
+MIN_TILE = 256  # the smallest TileResolution in a saved file (512 px: 2 tiles of 256)
+MAX_RESOLUTION = 16384  # Gaea 3 BuildResolution enum ceiling (x512 .. x16384)
+
+
 def set_resolution(doc: dict[str, Any], resolution: int) -> None:
     """Change the build resolution the way the Build Settings dialog saves it.
 
     Captures 12a_res4096 (4096) and 08_profile (512): ``Resolution`` and ``BucketResolution`` take the
     value, ``TileResolution`` becomes ``min(1024, resolution / 2)``, ``NumberOfTiles`` their ratio, and
-    an empty ``PostBuildScript`` appears before ``ColorSpace``.
+    an empty ``PostBuildScript`` appears before ``ColorSpace``. A tiled build keeps its number of tiles
+    (fewer when a tile would fall below ``MIN_TILE``).
     """
-    if resolution < 512 or resolution & (resolution - 1):
+    if not 512 <= resolution <= MAX_RESOLUTION or resolution & (resolution - 1):
         raise GaeaError(
-            "bad_resolution", f"{resolution} is not a power of two from 512 up", "use 1024, 2048 …"
+            "bad_resolution",
+            f"{resolution} is not a power of two in 512..{MAX_RESOLUTION}",
+            "use 1024, 2048 … 16384",
         )
     build = asset(doc)["BuildDefinition"]
-    tile = min(1024, resolution // 2)
+    if bd.is_tiled(build):
+        count = min(bd.get(build, "NumberOfTiles") or 2, resolution // MIN_TILE)
+        if count & (count - 1):  # Gaea's own default is 3 tiles
+            count = 2
+    else:
+        count = resolution // min(1024, resolution // 2)
     bd.put(
         build,
         Resolution=resolution,
-        BucketResolution=resolution,
-        TileResolution=tile,
-        NumberOfTiles=resolution // tile,
+        BucketResolution=resolution,  # one bucket: see set_tiled
+        TileResolution=resolution // count,
+        NumberOfTiles=count,
     )
     if not bd.nested(build) and "PostBuildScript" not in build:  # Gaea 2 only (captures 12a, 08)
         items = list(build.items())
@@ -545,10 +558,6 @@ def set_resolution(doc: dict[str, Any], resolution: int) -> None:
         items.insert(cut, ("PostBuildScript", ""))
         build.clear()
         build.update(items)
-
-
-ORGANIZE_FILES = ("NodeSubFolder", "None")  # NodeSubFolder: every saved file; None: Swarm loads it
-MIN_TILE = 256  # the smallest TileResolution in a saved file (512 px: 2 tiles of 256)
 
 
 def set_tiles(doc: dict[str, Any], tiles: int) -> None:
@@ -566,6 +575,22 @@ def set_tiles(doc: dict[str, Any], tiles: int) -> None:
             f"use a power of two up to {resolution // MIN_TILE}",
         )
     bd.put(build, TileResolution=resolution // tiles, NumberOfTiles=tiles)
+
+
+def set_tiled(doc: dict[str, Any], enabled: bool) -> None:
+    """Write the outputs as cropped tiles, or as single images (CroppedTiles in Gaea 3, Split in Gaea 2).
+
+    Gaea 3 keeps the ``Standard`` build type: the terrain is built once, then cut. With ``Hybrid`` and
+    more than one bucket, Swarm 3.0.0.3000 draws the whole terrain in every bucket (measured: four copies
+    of one mountain on 2 x 2 buckets), so ``Hybrid`` is not offered.
+    """
+    build = asset(doc)["BuildDefinition"]
+    if not bd.nested(build):
+        bd.put(build, Type="Split" if enabled else "Standard")
+        return
+    bd.put(build, Type="Standard", OutputType="CroppedTiles" if enabled else "SingleImage")
+    bd.put(build, BucketResolution=bd.get(build, "Resolution"))
+    build["Mode"].pop("HybridSubdivision", None)
 
 
 def set_organize(doc: dict[str, Any], value: str) -> None:

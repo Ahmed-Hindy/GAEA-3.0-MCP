@@ -32,7 +32,9 @@ from .serializer import read_terrain
 from .skeleton import nodes
 from .swarm import ACTIVE, BUILD_COPY, SIDE_FILES, get_manager
 
-CACHE_DIR_NAMES = frozenset({"cache", ".cache", ".gaea_cache", "bakecache", "thumbnails"})
+CACHE_DIR_NAMES = frozenset(
+    {"cache", ".cache", ".gaea_cache", "bakecache", "thumbnails", ".buildartifacts"}
+)
 CACHE_SUFFIXES = frozenset({".tmp", ".cache", ".bak"})
 INPUT_NODE_KINDS = frozenset({"File", "Import"})
 

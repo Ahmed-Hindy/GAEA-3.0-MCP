@@ -34,10 +34,13 @@ finished job leaves ``.job.json`` in its build folder, so it can still be read a
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
+import os
 import queue
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -60,6 +63,7 @@ FAILURE_MARKS = ("failed to load", "build failed", "unhandled exception", " err 
 JOB_FILE = ".job.json"
 VARS_FILE = "vars.json"
 BUILD_COPY = ".build.terrain"  # Gaea 3: the terrain copy that points Swarm at the build folder
+BUILD_ARTIFACTS_DIR = ".buildartifacts"  # Gaea 3: intermediate .graw bucket cache inside build folder
 CONSOLE_FILE = "swarm.txt"  # Gaea 3: Swarm's console output
 REPORT_FILE = "report.txt"  # Gaea 3: written by Swarm itself
 MANIFEST_FILE = "build_manifest.json"  # reproducible build metadata
@@ -192,13 +196,40 @@ def swarm_command(
     return args
 
 
-def build_copy(terrain: Path, buildpath: Path) -> Path:
-    """Gaea 3: a copy of ``terrain`` in ``buildpath`` that writes its files into ``buildpath``."""
+def build_copy(
+    terrain: Path,
+    buildpath: Path,
+    region: str | None = None,
+    resolution: int | None = None,
+) -> Path:
+    """Gaea 3: copy ``terrain`` into ``buildpath`` with ``Destination`` (and tiled/region scope) set."""
+    from . import features as ft
     from .serializer import dumps, read_terrain
 
     doc = read_terrain(terrain)
-    build = doc["Assets"]["$values"][0]["BuildDefinition"]
+    asset_obj = doc["Assets"]["$values"][0]
+    build = asset_obj["BuildDefinition"]
     bd.put(build, Destination=str(buildpath))
+    if bd.nested(build) and bd.get(build, "Type") == "Hybrid":
+        bd.put(build, Type="Standard")  # Hybrid buckets each hold the whole terrain (features.set_tiled)
+    if bd.is_tiled(build):
+        if bd.get(build, "PreserveTiledCache") is None:
+            bd.put(build, PreserveTiledCache=False)
+        if resolution is not None:
+            ft.set_resolution(doc, resolution)
+    if region and bd.nested(build):
+        regions = asset_obj["Terrain"].get("Regions", {}).get("$values", [])
+        found = next((r for r in regions if r.get("Name") == region), None)
+        if found is not None:
+            build.setdefault("Mode", {})["Type"] = "Region"
+            scope = build.setdefault("Scope", {})
+            scope["Portion"] = found
+            if "ProportionatePosition" in found:
+                scope["Position"] = copy.deepcopy(found["ProportionatePosition"])
+            else:
+                scope.pop("Position", None)
+            size = int(found["Size"])
+            bd.put(build, Resolution=size, BucketResolution=size)
     buildpath.mkdir(parents=True, exist_ok=True)
     target = buildpath / BUILD_COPY
     target.write_text(dumps(doc), encoding="utf-8", newline="")
@@ -381,10 +412,70 @@ def job_progress(job: Job, path: Path) -> dict[str, Any]:
     return progress
 
 
-def list_outputs(buildpath: Path, since: float = 0.0) -> list[Path]:
-    """Files a build wrote into its folder (any depth), without the MCP's own side files."""
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def clean_build_artifacts(buildpath: Path, preserve: bool = False) -> int:
+    """Remove Gaea 3's ``.BuildArtifacts`` bucket cache after Swarm exits unless ``preserve`` is True.
+
+    Swarm 3.0.0.3000 prints ``Cleaning tiled cache...`` with ``PreserveTiledCache: false``, yet leaves
+    hundreds of GB of ``.graw`` bucket files behind on disk (e.g. 243 GB on a 32K 4x4 build).
+    Refuses symlinks, junctions, and any path escaping ``buildpath``. Returns bytes freed.
+    """
+    if preserve or not buildpath.is_dir() or _is_link(buildpath):
+        return 0
+    root = buildpath.resolve()
+    freed = 0
     try:
-        found = [p for p in buildpath.rglob("*") if p.is_file() and p.name not in SIDE_FILES]
+        children = list(buildpath.iterdir())
+    except OSError:
+        return 0
+    for child in children:
+        if child.name.lower() != BUILD_ARTIFACTS_DIR or not child.is_dir() or _is_link(child):
+            continue
+        try:
+            resolved = child.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(root) or resolved == root:
+            continue
+        has_link = False
+        size = 0
+        for sub_root, sub_dirs, sub_files in os.walk(child, followlinks=False):
+            for entry in (*sub_dirs, *sub_files):
+                if _is_link(Path(sub_root) / entry):
+                    has_link = True
+                    break
+            if has_link:
+                break
+            for fname in sub_files:
+                try:
+                    size += (Path(sub_root) / fname).stat().st_size
+                except OSError:
+                    continue
+        if has_link:
+            log.warning("refused to clean %s: contains a symlink or junction", child)
+            continue
+        try:
+            shutil.rmtree(child)
+            freed += size
+            log.info("cleaned %s (%d bytes freed)", child, size)
+        except OSError as exc:
+            log.warning("failed to clean %s: %s", child, exc)
+    return freed
+
+
+def list_outputs(buildpath: Path, since: float = 0.0) -> list[Path]:
+    """Files a build wrote into its folder (any depth), without side files or .BuildArtifacts."""
+    try:
+        found = [
+            p
+            for p in buildpath.rglob("*")
+            if p.is_file()
+            and p.name not in SIDE_FILES
+            and not any(part.lower() == BUILD_ARTIFACTS_DIR for part in p.relative_to(buildpath).parts)
+        ]
     except OSError:
         return []
     return sorted(p for p in found if p.suffix.lower() != ".terrain" and p.stat().st_mtime >= since - 1)
@@ -489,9 +580,27 @@ class JobManager:
             vars_file = buildpath / VARS_FILE
             vars_file.write_text(json.dumps(job.variables), encoding="utf-8")
         g3 = cfg.major >= 3
-        terrain = build_copy(Path(job.terrain), buildpath) if g3 else Path(job.terrain)
+        cli_resolution = job.resolution
+        preserve_tiled_cache = False
+        if g3:
+            from .serializer import read_terrain
+
+            src_build = bd.definition(read_terrain(Path(job.terrain)))
+            src_tiled = bd.is_tiled(src_build)
+            preserve_tiled_cache = bool(bd.get(src_build, "PreserveTiledCache"))
+            terrain = build_copy(
+                Path(job.terrain),
+                buildpath,
+                region=job.region,
+                resolution=job.resolution if src_tiled else None,
+            )
+            if src_tiled:
+                # --Resolution overrides the tile sizes; build_copy wrote them into .build.terrain.
+                cli_resolution = None
+        else:
+            terrain = Path(job.terrain)
         args = swarm_command(
-            cfg, terrain, buildpath, job.resolution, job.seed, vars_file, job.profile, job.region
+            cfg, terrain, buildpath, cli_resolution, job.seed, vars_file, job.profile, job.region
         )
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -539,6 +648,8 @@ class JobManager:
         job.slept_s = round(slept, 1) if slept > 2 else 0.0  # below: clock corrections
         job.exit_code = proc.returncode
         job.pid = None
+        if g3:
+            clean_build_artifacts(buildpath, preserve=preserve_tiled_cache)
         job.outputs = [str(p) for p in list_outputs(buildpath, job.started)]
         found = find_log(cfg, job)
         if found:

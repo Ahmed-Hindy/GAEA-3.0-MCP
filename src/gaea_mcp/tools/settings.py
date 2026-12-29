@@ -51,10 +51,13 @@ def _regions(doc: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _build_line(build: dict[str, Any]) -> str:
-    return (
+    line = (
         f"{bd.get(build, 'Resolution')} px, {bd.get(build, 'NumberOfTiles')} tiles of "
         f"{bd.get(build, 'TileResolution')}, organise {bd.get(build, 'OrganizeFiles')}"
     )
+    if bd.is_tiled(build):
+        line += ", tiled"
+    return line
 
 
 def _region_line(region: dict[str, Any]) -> str:
@@ -181,13 +184,14 @@ def edit_settings(
     width_m: float | None = None,
     relief_m: float | None = None,
     bake_resolution: int | None = None,
+    tiled: bool | None = None,
 ) -> str:
     cfg = get_config()
     path, doc = open_terrain(file, cfg)
     if action != "set_scale" and (width_m is not None or relief_m is not None):
         raise GaeaError("bad_arguments", "Use set_scale for width_m and relief_m")
-    if action != "set_build" and bake_resolution is not None:
-        raise GaeaError("bad_arguments", "Use set_build for bake_resolution")
+    if action != "set_build" and (bake_resolution is not None or tiled is not None):
+        raise GaeaError("bad_arguments", "Use set_build for bake_resolution and tiled")
     if action == "list":
         return list_settings(doc, detail)
     warnings: list[str] = []
@@ -197,22 +201,25 @@ def edit_settings(
         asset(doc)["Terrain"].update(values)
         lines = [f"width {values['Width']} m, relief {values['Height']} m, ratio {values['Ratio']}"]
     elif action == "set_build":
-        if resolution is None and tiles is None and organisation is None and bake_resolution is None:
+        if all(v is None for v in (resolution, tiles, organisation, bake_resolution, tiled)):
             raise GaeaError(
                 "missing_argument",
                 "set_build needs a setting",
-                "pass resolution, bake_resolution, tiles or organisation",
+                "pass resolution, bake_resolution, tiles, tiled or organisation",
             )
+        if tiled is not None:
+            ft.set_tiled(doc, tiled)
         # the Build Settings dialog rewrites the tile fields whenever it is used (captures 18, 19)
-        if resolution is not None or tiles is not None or organisation is not None:
+        if any(v is not None for v in (resolution, tiles, organisation, tiled)):
             ft.set_resolution(doc, bd.get(build, "Resolution") if resolution is None else resolution)
         if bake_resolution is not None:
             bake.set_bake_resolution(doc, bake_resolution)
         if tiles is not None:
             ft.set_tiles(doc, tiles)
-            warnings.append(
-                "tiles: saved files only hold the dialog's own tile count; the build type stays Standard"
-            )
+            if not bd.is_tiled(build):
+                warnings.append(
+                    "tiles: tile count updated, but output stays SingleImage; pass tiled=true for image tiles"
+                )
         if organisation is not None:
             ft.set_organize(doc, organisation)
             if organisation != "NodeSubFolder":
@@ -296,7 +303,8 @@ def register(mcp: MCPServer) -> None:
             str, Field(max_length=260, description="terrain name (alpine or alpine_v003) or path")
         ],
         resolution: Annotated[
-            int | None, Field(ge=512, le=16384, description="set_build: 512, 1024, 2048 …")
+            int | None,
+            Field(ge=512, le=16384, description="set_build: 512, 1024, 2048 …"),
         ] = None,
         bake_resolution: Annotated[
             int | None,
@@ -309,6 +317,10 @@ def register(mcp: MCPServer) -> None:
             float | None, Field(strict=True, description="set_scale: vertical span in metres, not altitude")
         ] = None,
         tiles: Annotated[int | None, Field(ge=1, le=64, description="set_build: tiles per side")] = None,
+        tiled: Annotated[
+            bool | None,
+            Field(description="set_build: true writes each output as image tiles, false as one image"),
+        ] = None,
         organisation: Annotated[
             Organisation | None, Field(description="set_build: NodeSubFolder | None")
         ] = None,
@@ -364,6 +376,7 @@ def register(mcp: MCPServer) -> None:
                 width_m,
                 relief_m,
                 bake_resolution,
+                tiled,
             ),
         )
 

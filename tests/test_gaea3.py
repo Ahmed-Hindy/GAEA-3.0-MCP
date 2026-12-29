@@ -15,7 +15,7 @@ import pytest
 from gaea_mcp import config as config_module
 from gaea_mcp import setup
 from gaea_mcp.core import builddef as bd
-from gaea_mcp.core import formats, g3compat, swarm
+from gaea_mcp.core import formats, g3compat, housekeeping, swarm
 from gaea_mcp.core.catalog import Catalog
 from gaea_mcp.core.graph import add_node, new_port
 from gaea_mcp.core.skeleton import file_major, is_gaea3, new_terrain, nodes
@@ -291,3 +291,152 @@ def test_gaea3_build_writes_a_copy_that_points_at_the_build_folder(tmp_path: Pat
     written = json.loads(copy.read_text(encoding="utf-8"))
     assert bd.get(bd.definition(written), "Destination") == str(tmp_path / "build")
     assert copy.parent == tmp_path / "build"
+
+
+def test_gaea3_tiled_settings_keep_one_bucket(cfg, g3_cfg, tmp_path: Path) -> None:
+    from gaea_mcp.core import features as ft
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.core.sandbox import today_dir
+    from gaea_mcp.core.serializer import read_terrain, write_terrain
+    from gaea_mcp.tools.settings import edit_settings
+
+    box = today_dir(cfg)
+    src = write_terrain(new_terrain(g3_cfg), box / "canyon_tiled_g3_v001.terrain", cfg=cfg)
+    out = edit_settings("set_build", str(src), resolution=16384, tiles=8, tiled=True)
+    assert "16384 px, 8 tiles of 2048" in out and ", tiled" in out
+    doc = read_terrain(box / "canyon_tiled_g3_v002.terrain")
+    build = bd.definition(doc)
+    assert build["Mode"] == {"Type": "Standard"}  # Hybrid repeats the terrain in every bucket
+    assert build["Output"]["Type"] == "CroppedTiles"
+    assert build["Sizing"]["BucketResolution"] == build["Sizing"]["Resolution"] == 16384
+    with pytest.raises(GaeaError, match="32768"):
+        ft.set_resolution(doc, 32768)
+
+    # a file saved as Hybrid in Gaea is built as Standard; its own copy is not changed
+    bd.put(build, Type="Hybrid", HybridSubdivision="Balanced", BucketResolution=2048)
+    saved = write_terrain(doc, box / "hybrid_g3_v001.terrain", cfg=cfg)
+    copied = bd.definition(read_terrain(swarm.build_copy(saved, tmp_path / "b", resolution=1024)))
+    assert copied["Mode"]["Type"] == "Standard"
+    assert copied["Sizing"]["BucketResolution"] == copied["Sizing"]["Resolution"] == 1024
+    assert copied["Tiles"]["CountPerAxis"] == 4 and copied["Tiles"]["Resolution"] == 256
+    assert bd.get(bd.definition(read_terrain(saved)), "Type") == "Hybrid"
+
+    single = edit_settings("set_build", str(box / "canyon_tiled_g3_v002.terrain"), tiled=False)
+    assert ", tiled" not in single
+
+
+def test_gaea3_build_copy_populates_region_scope_and_filters_artifacts(tmp_path: Path, g3_cfg) -> None:
+    from gaea_mcp.core import features as ft
+    from gaea_mcp.core.serializer import read_terrain, write_terrain
+
+    doc = new_terrain(g3_cfg)
+    ft.set_resolution(doc, 4096)
+    ft.add_region(doc, "hero_n", (0.2, 0.5, 0.9), size=2048, width=0.25, x=0.375, y=0.75)
+    src = write_terrain(doc, tmp_path / "reg.terrain", cfg=g3_cfg)
+
+    bdir = tmp_path / "build"
+    copy_path = swarm.build_copy(src, bdir, region="hero_n")
+    copied = read_terrain(copy_path)
+    bdef = bd.definition(copied)
+    assert bdef["Mode"]["Type"] == "Region"
+    assert bdef["Scope"]["Portion"]["Name"] == "hero_n"
+    assert bdef["Scope"]["Position"] == {"X": 0.375, "Y": 0.75}
+    assert bdef["Sizing"]["Resolution"] == 2048
+    assert bdef["Sizing"]["BucketResolution"] == 2048
+
+    (bdir / ".BuildArtifacts").mkdir(parents=True, exist_ok=True)
+    (bdir / ".BuildArtifacts" / "101_Mountain_Out_y0_x0.graw").write_bytes(b"cache")
+    tile_exr = bdir / "height_Out_y0_x0.exr"
+    tile_exr.write_bytes(b"exr")
+    assert swarm.list_outputs(bdir) == [tile_exr]
+    assert housekeeping.build_files(bdir) == [tile_exr]
+    assert swarm.clean_build_artifacts(bdir, preserve=True) == 0
+    assert (bdir / ".BuildArtifacts").is_dir()
+    assert swarm.clean_build_artifacts(bdir, preserve=False) == 5
+    assert not (bdir / ".BuildArtifacts").exists()
+    assert tile_exr.is_file()
+
+
+def test_gaea3_job_cleans_build_artifacts_unless_preserved(
+    tmp_path: Path, g3_cfg, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from gaea_mcp.core import features as ft
+    from gaea_mcp.core.serializer import write_terrain
+
+    for keep in (False, True):
+        doc = new_terrain(g3_cfg)
+        ft.set_tiled(doc, True)
+        ft.set_resolution(doc, 2048)
+        ft.set_tiles(doc, 2)
+        bd.put(bd.definition(doc), PreserveTiledCache=keep)
+        t_path = write_terrain(doc, tmp_path / f"t_{keep}.terrain", cfg=g3_cfg)
+        bdir = tmp_path / f"out_{keep}"
+        code = (
+            f"from pathlib import Path; b = Path({str(bdir)!r}); "
+            "(b / '.BuildArtifacts').mkdir(parents=True, exist_ok=True); "
+            "(b / '.BuildArtifacts' / '101_Out_y0_x0.graw').write_bytes(b'1234567'); "
+            "(b / 'height_Out_y0_x0.exr').write_bytes(b'exr'); "
+            "(b / 'report.txt').write_text('Result: Success\\nNode failure events: 0\\n')"
+        )
+        monkeypatch.setattr(swarm, "swarm_command", lambda *a, _c=code, **k: [sys.executable, "-c", _c])
+        mgr = swarm.JobManager(g3_cfg)
+        job = swarm.Job(id=f"j-{keep}", terrain=str(t_path), buildpath=str(bdir), timeout_s=20)
+        mgr.wait(mgr.submit(job), 20)
+        assert job.state == "done", job.message
+        assert (bdir / ".BuildArtifacts").exists() is keep
+        assert [Path(p).name for p in job.outputs] == ["height_Out_y0_x0.exr"]
+
+
+def test_schema_syncs_legacy_example_ports_without_clobbering_mixer() -> None:
+    schema = {
+        "gaea_version": "3.0.0.3000",
+        "nodes": {
+            "Thermal": {
+                "json_type": "QuadSpinner.Gaea.Nodes.Thermal, Gaea.Nodes",
+                "params": {},
+                "ports": [
+                    ["In", "PrimaryIn, Required", "In"],
+                    ["Out", "PrimaryOut", "Out"],
+                    ["Deposits", "Out", "Loose"],
+                    ["DebrisHash", "Out", "DebrisHash"],
+                ],
+            },
+            "Mixer": {
+                "json_type": "QuadSpinner.Gaea.Nodes.Mixer, Gaea.Nodes",
+                "params": {},
+                "ports": [
+                    ["In", "PrimaryIn, Required", "In"],
+                    ["Out", "PrimaryOut", "Out"],
+                    ["Layer1", "In", "Layer1"],
+                    ["Mask1", "In", "Mask1"],
+                ],
+            },
+        },
+    }
+    data = {
+        "nodes": {
+            "Thermal": {
+                "params": {},
+                "ports": [["In", "PrimaryIn, Required"], ["Out", "PrimaryOut"], ["Deposits", "Out"]],
+            },
+            "Mixer": {
+                "params": {},
+                "ports": [
+                    ["In", "PrimaryIn, Required"],
+                    ["Out", "PrimaryOut"],
+                    ["Layer1", "In"],
+                    ["Mask1", "In"],
+                    ["Layer2", "In"],
+                    ["Mask2", "In"],
+                ],
+            },
+        },
+        "meta": {},
+    }
+    unmapped = {"gui_without_key": {}, "coverage": {}}
+    setup.apply_g3_schema(data, unmapped, schema, catalog())
+    assert ["DebrisHash", "Out"] in data["nodes"]["Thermal"]["ports"]
+    assert data["nodes"]["Thermal"]["port_display"] == {"Deposits": "Loose"}
+    assert ["Layer2", "In"] in data["nodes"]["Mixer"]["ports"]

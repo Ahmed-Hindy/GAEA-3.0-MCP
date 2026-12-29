@@ -44,7 +44,7 @@ from .core.serializer import read_terrain
 log = logging.getLogger("gaea_mcp.setup")
 
 FORMAT = 1
-SETUP_VERSION = 5  # 2.2: label-matched params, homonyms and Mixer 15 layers
+SETUP_VERSION = 6  # 2.6.1: sync Gaea 3 class ports for legacy-example nodes (e.g. Thermal.DebrisHash)
 UNMAPPED_NAME = "unmapped.json"
 
 # JSON key -> GUI name where the two differ by more than spaces and case.
@@ -702,6 +702,15 @@ def apply_g3_schema(
                 params.pop(key)
                 removed += 1
             if "ports" in cls:
+                node["ports"], node["port_display"] = _class_ports(cls)
+                node.pop("port_variants", None)
+        elif "ports" in cls and node.get("ports"):
+            # Gaea 3 ships legacy Gaea 2 files under Resources/Examples/Legacy whose ports predate 3.0
+            # (e.g. Thermal missing DebrisHash). Sync to 3.0 class ports unless the example carries
+            # dynamic ports omitted from the static class header (e.g. Mixer's Layer2/Mask2).
+            cls_names = {p[0] for p in cls["ports"]}
+            cur_names = {p[0] for p in node["ports"]}
+            if cls_names >= cur_names:
                 node["ports"], node["port_display"] = _class_ports(cls)
                 node.pop("port_variants", None)
         info = catalog.nodes.get(DISPLAY_NAMES.get(name) or name)
