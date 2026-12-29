@@ -697,3 +697,47 @@ def test_graph_combine_colors_action(cfg, g3_cfg) -> None:
     assert not [i for i in issues if i.level == "error"], issues
     combines = [n for n in nodes(v2).values() if n.get("Name", "").startswith("RockBlend_")]
     assert len(combines) == 2
+
+
+def test_v30_gui_feasibility_audit_report_and_tool(tmp_path: Path, g3_cfg) -> None:
+    import asyncio
+
+    from mcp.client.client import Client
+
+    from gaea_mcp.core import gui_audit
+    from gaea_mcp.server import mcp
+
+    # Present binaries report supported_via_cli / supported_via_swarm / present_not_probed.
+    fake_dir = tmp_path / "gaea3"
+    fake_dir.mkdir()
+    for name in gui_audit.INSPECTED_BINARIES:
+        (fake_dir / name).write_bytes(b"x")
+    present_cfg = config_module.Config(**{**g3_cfg.__dict__, "gaea_path": fake_dir})
+    present = gui_audit.audit_gui_interfaces(present_cfg)
+    assert present["missing_binaries"] == []
+    assert present["capabilities"]["open_terrain_in_gui"]["status"] == "supported_via_cli"
+    assert present["capabilities"]["read_active_document"]["status"] == "partial_window_title_only"
+    assert present["capabilities"]["warm_swarmhost_worker"]["status"] == "present_not_probed"
+    assert present["capabilities"]["headless_swarm_operations"]["status"] == "supported_via_swarm"
+    present_lines = gui_audit.format_gui_audit(present)
+    assert 1 <= len(present_lines) <= 15
+    assert "binaries: all 5 present" in present_lines[1]
+
+    # Missing binaries report missing_binary in both JSON report and formatted text.
+    missing_cfg = config_module.Config(**{**g3_cfg.__dict__, "gaea_path": tmp_path / "missing"})
+    missing = gui_audit.audit_gui_interfaces(missing_cfg)
+    assert set(missing["missing_binaries"]) == set(gui_audit.INSPECTED_BINARIES)
+    assert missing["capabilities"]["open_terrain_in_gui"]["status"] == "missing_binary"
+    assert missing["capabilities"]["warm_swarmhost_worker"]["status"] == "missing_binary"
+    assert missing["capabilities"]["headless_swarm_operations"]["status"] == "missing_binary"
+    missing_lines = gui_audit.format_gui_audit(missing)
+    assert 1 <= len(missing_lines) <= 15
+    assert "binaries: missing" in missing_lines[1] and "Gaea.Swarm.exe" in missing_lines[1]
+
+    async def _call() -> str:
+        async with Client(mcp) as client:
+            return (await client.call_tool("gaea", {"action": "gui_audit"})).content[0].text
+
+    reply = asyncio.run(_call())
+    assert "v3.0 GUI feasibility audit" in reply
+    assert len(reply.splitlines()) <= 15

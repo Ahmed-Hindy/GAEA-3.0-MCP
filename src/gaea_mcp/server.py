@@ -26,6 +26,7 @@ from .config import (
     gaea_version,
     get_config,
 )
+from .core import gui_audit
 from .core.crashes import crash_lines
 from .logging_setup import setup_logging, tail_log
 from .strict import make_strict
@@ -57,7 +58,7 @@ mcp = MCPServer(
     log_level=get_config().log_level.upper(),  # type: ignore[arg-type]
 )
 
-GaeaAction = Literal["info", "doctor", "logs", "config"]
+GaeaAction = Literal["info", "doctor", "logs", "config", "gui_audit"]
 
 
 def _mark(ok: bool) -> str:
@@ -172,10 +173,10 @@ def _doctor(cfg: Config) -> list[str]:
 
 @mcp.tool(name="gaea", structured_output=False)
 def gaea(
-    action: Annotated[GaeaAction, Field(description="info | doctor | logs | config")],
+    action: Annotated[GaeaAction, Field(description="info | doctor | logs | config | gui_audit")],
     lines: Annotated[int, Field(ge=1, le=200, description="logs only: number of lines")] = 20,
 ) -> str:
-    """Server status: info (paths, versions), doctor (health and setup checks), logs (log tail), config."""
+    """Server status: info (paths, versions), doctor (checks), logs, config, gui_audit."""
     cfg = get_config()
     log.info("gaea action=%s", action)
     try:
@@ -185,6 +186,8 @@ def gaea(
             out = _doctor(cfg)
         elif action == "logs":
             out = tail_log(cfg, lines) or [f"Log is empty: {cfg.log_file}"]
+        elif action == "gui_audit":
+            out = gui_audit.format_gui_audit(gui_audit.audit_gui_interfaces(cfg))
         else:
             out = cfg.as_lines()
     except Exception as exc:  # noqa: BLE001 - a tool never raises

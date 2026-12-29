@@ -173,6 +173,8 @@ Ces points n’ont pas de version fixée et ne bloquent ni la 2.7 ni la 2.8.
 
 ## 3.0 · Pilotage de Gaea ouvert, sous réserve de faisabilité
 
+Voir [docs/v3_gui_feasibility.md](docs/v3_gui_feasibility.md) (inspection statique des binaires et du schéma `gaea://` ; essais en fenêtre ouverte à mener sur une scène jetable).
+
 Commencer par inventorier les interfaces utilisables avec la licence installée. Tester sur une scène jetable la lecture du projet actif, la sélection, la caméra, le soleil puis la capture du viewport. Une commande doit pouvoir identifier le bon document, relire son résultat et préserver les modifications non enregistrées. Si une interface fiable manque, indiquer clairement que l’action reste manuelle. Garder le fonctionnement par fichiers et Swarm indépendant de cette exploration.
 
 ## Vérification de chaque livraison
