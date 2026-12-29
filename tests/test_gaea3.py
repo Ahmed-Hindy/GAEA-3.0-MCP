@@ -440,3 +440,260 @@ def test_schema_syncs_legacy_example_ports_without_clobbering_mixer() -> None:
     assert ["DebrisHash", "Out"] in data["nodes"]["Thermal"]["ports"]
     assert data["nodes"]["Thermal"]["port_display"] == {"Deposits": "Loose"}
     assert ["Layer2", "In"] in data["nodes"]["Mixer"]["ports"]
+
+
+def test_mixer_combine_alternative_and_effect_verifier(tmp_path: Path, g3_cfg) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from gaea_mcp.core import catalog as cat
+    from gaea_mcp.core import graph as g
+    from gaea_mcp.core import mixer, validator
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.core.templates import get_templates
+    from gaea_mcp.tools.catalog import _node_json
+
+    tpls = get_templates()
+    # Non-destructive Combine chain (1 layer and multi-layer)
+    with pytest.raises(GaeaError):
+        mixer.combine_color_chain("c1", [])
+    with pytest.raises(GaeaError):
+        mixer.combine_color_chain("c1", [{"mask_id": "m"}])
+    for bad_layer in (
+        {"layer_id": "c2", "mode": "NotAMode"},
+        {"layer_id": "c2", "blending": float("nan")},
+        {"layer_id": "c2", "blending": "half"},
+        {"layer_id": "c2", "blending": 1.5},
+        {"layer_id": "c2", "blending": True},
+    ):
+        with pytest.raises(GaeaError) as exc_info:
+            mixer.combine_color_chain("c1", [bad_layer])
+        assert exc_info.value.code == "bad_mixer_layers"
+
+    chain = mixer.combine_color_chain(
+        "c1",
+        [
+            {"layer_id": "c2", "mask_id": "m", "blending": 0.8},
+            {"layer_id": "c3", "blending": 0.5, "mode": "Multiply"},
+        ],
+    )
+    assert len(chain["nodes"]) == 2
+    assert chain["output_node"] == "color_blend_2"
+
+    src_type = "Colorize" if "Colorize" in tpls.nodes else "SatMap"
+    spec = {
+        "name": "combine_chain_test",
+        "nodes": [
+            {"id": "m", "type": "Mountain", "params": {"Seed": 1}},
+            {"id": "c1", "type": src_type},
+            {"id": "c2", "type": src_type},
+            {"id": "c3", "type": src_type},
+            *chain["nodes"],
+        ],
+        "edges": [
+            {"from": "m", "to": "c1"},
+            {"from": "m", "to": "c2"},
+            {"from": "m", "to": "c3"},
+            *chain["edges"],
+        ],
+        "exports": [{"node": chain["output_node"], "filename": "Out", "format": "PNG8"}],
+    }
+    doc = g.from_spec(spec, tpls, g3_cfg)
+    issues = validator.validate(doc, g3_cfg, tpls, for_build=True)
+    assert not [i for i in issues if i.level == "error"], issues
+
+    # Verify pixel-diff helper on identical vs changed RGB images
+    base_p = tmp_path / "base.png"
+    same_p = tmp_path / "same.png"
+    diff_p = tmp_path / "diff.png"
+    Image.fromarray(np.full((32, 32, 3), [220, 40, 40], dtype=np.uint8)).save(base_p)
+    Image.fromarray(np.full((32, 32, 3), [220, 40, 40], dtype=np.uint8)).save(same_p)
+    Image.fromarray(np.full((32, 32, 3), [40, 40, 220], dtype=np.uint8)).save(diff_p)
+
+    same_res = mixer.verify_mixer_effect(base_p, same_p)
+    diff_res = mixer.verify_mixer_effect(base_p, diff_p)
+    assert same_res["effective"] is False and same_res["changed_pct"] == 0.0
+    assert diff_res["effective"] is True and diff_res["changed_pct"] == 100.0
+
+    # Validator emits mixer_swarm recommending Combine
+    mx_doc = new_terrain(g3_cfg)
+    mx = add_node(mx_doc, template("Mixer"))
+    g.mark_export(mx_doc, mx["Id"], template("Mixer"), "mx", "PNG8")
+    mx_issues = [i for i in validator.validate(mx_doc, g3_cfg, tpls) if i.code == "mixer_swarm"]
+    assert mx_issues and "Combine" in mx_issues[0].fix
+
+    nodes_cat = cat.get_catalog().nodes
+    if "Mixer" in nodes_cat:
+        assert "swarm_note" in _node_json(nodes_cat["Mixer"])
+
+
+def test_catalog_verifiable_coverage_matrix_and_unmapped_qualification() -> None:
+    from gaea_mcp.core import catalog as cat
+    from gaea_mcp.core import coverage
+    from gaea_mcp.core.templates import get_templates
+    from gaea_mcp.tools.catalog import _coverage
+
+    assert coverage.qualify_unmapped_param("Mesher", "Create UVs")["category"] == "legacy_doc_label"
+    assert coverage.qualify_unmapped_param("Mesher", "Create UVs")["replaced_by"] == "UVMode"
+    assert coverage.qualify_unmapped_param("MathX", "Open Editor")["category"] == "ui_command"
+    assert coverage.qualify_unmapped_param("Trees", "Preview Info")["category"] == "ui_readonly"
+    assert coverage.qualify_unmapped_param("Mountain", "NonExistent")["category"] == "unknown"
+
+    c = cat.get_catalog()
+    tpls = get_templates()
+    report = coverage.build_coverage_report(c, tpls, gaea_major=3)
+    by_name = {e["name"]: e for e in report["nodes"]}
+    if "Mixer" in by_name:
+        assert by_name["Mixer"]["measured_effect"] == "known_swarm_noop"
+    for en in ("CutNoise", "FileSequence", "Pond", "SpectralEmbedder"):
+        if en in by_name and not by_name[en]["has_template"]:
+            assert by_name[en]["build_status"] == "unregistered_in_swarm"
+            assert by_name[en]["measured_effect"] == "unavailable"
+
+    # Deterministic synthetic catalog tests all 3 coverage fixes even without a live Nodes.json.
+    from gaea_mcp.core.catalog import Catalog, Node
+    from gaea_mcp.core.templates import NodeTemplate, Templates
+
+    def _syn_tpl(name: str, instances: int) -> NodeTemplate:
+        return NodeTemplate(
+            name=name,
+            json_type=f"QuadSpinner.Gaea.Nodes.{name}, Gaea.Nodes",
+            version=None,
+            key_order=(),
+            param_keys=(),
+            ports=(("Out", "PrimaryOut"),),
+            instances=instances,
+            params={},
+            lookup={},
+            port_names=frozenset({"Out"}),
+        )
+
+    syn_cat = Catalog(
+        nodes={
+            n: Node(name=n, description="", params=())
+            for n in ("Mountain", "Slope", "Mixer", "CutNoise")
+        },
+        examples_dir=Path("."),
+    )
+    syn_tpls = Templates(
+        nodes={
+            "Mountain": _syn_tpl("Mountain", 3),
+            "Slope": _syn_tpl("Slope", 2),
+            "Mixer": _syn_tpl("Mixer", 1),
+        },
+        modifiers={},
+        node_tail=(),
+        port_keys=(),
+        meta={},
+    )
+
+    synthetic = coverage.build_coverage_report(
+        syn_cat, syn_tpls, g3_check={"nodes": {"Mountain": "ok"}, "schema_nodes": {}}, gaea_major=3
+    )
+    syn_by_name = {e["name"]: e for e in synthetic["nodes"]}
+    assert synthetic["summary"]["build_verified"] == 1
+    assert synthetic["summary"]["seen_in_example"] == 2
+    assert syn_by_name["Mountain"]["build_status"] == "ok"
+    assert syn_by_name["Mountain"]["measured_effect"] == "untested"
+    assert syn_by_name["Slope"]["build_status"] == "seen_in_example"
+    assert syn_by_name["Slope"]["measured_effect"] == "untested"
+    assert syn_by_name["Mixer"]["build_status"] == "seen_in_example"
+    assert syn_by_name["Mixer"]["measured_effect"] == "known_swarm_noop"
+    assert syn_by_name["CutNoise"]["build_status"] == "unregistered_in_swarm"
+    assert syn_by_name["CutNoise"]["measured_effect"] == "unavailable"
+
+    # g3_baseline_check.json must only apply on Gaea 3+.
+    g2_report = coverage.build_coverage_report(
+        syn_cat, syn_tpls, g3_check={"nodes": {"Mountain": "ok"}, "schema_nodes": {}}, gaea_major=2
+    )
+    g2_by_name = {e["name"]: e for e in g2_report["nodes"]}
+    assert g2_report["summary"]["build_verified"] == 0
+    assert g2_report["summary"]["seen_in_example"] == 3
+    assert g2_by_name["Mountain"]["build_status"] == "seen_in_example"
+    assert g2_by_name["Mixer"]["measured_effect"] == "untested"
+    assert g2_by_name["CutNoise"]["build_status"] == "missing_template"
+    assert g2_by_name["CutNoise"]["measured_effect"] == "untested"
+
+    lines = _coverage(c, tpls, None, None, detail=False)
+    assert 1 <= len(lines) <= 15
+    assert "coverage:" in lines[0] and "seen-in-example" in lines[0] and "params:" in lines[1]
+
+    raw_json = _coverage(c, tpls, "Mixer", None, detail=True)
+    parsed = json.loads(raw_json[0])
+    assert "summary" in parsed and "nodes" in parsed
+
+
+def test_graph_combine_colors_action(cfg, g3_cfg) -> None:
+    from gaea_mcp.core import graph as g
+    from gaea_mcp.core import validator
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.core.sandbox import today_dir
+    from gaea_mcp.core.serializer import read_terrain, write_terrain
+    from gaea_mcp.core.templates import get_templates
+    from gaea_mcp.tools.graph import edit_graph
+
+    tpls = get_templates()
+    src_type = "Colorize" if "Colorize" in tpls.nodes else "SatMap"
+    doc = g.from_spec(
+        {
+            "name": "combine_tool_test",
+            "nodes": [
+                {"id": "m", "type": "Mountain", "params": {"Seed": 7}},
+                {"id": "c1", "type": src_type, "name": "BaseCol"},
+                {"id": "c2", "type": src_type, "name": "LayerCol"},
+                {"id": "c3", "type": src_type, "name": "TopCol"},
+                {"id": "mask", "type": "Slope", "name": "SlopeMask"},
+                {"id": "out", "type": "Adjust", "name": "FinalOut"},
+            ],
+            "edges": [
+                {"from": "m", "to": "c1"},
+                {"from": "m", "to": "c2"},
+                {"from": "m", "to": "c3"},
+                {"from": "m", "to": "mask"},
+            ],
+            "exports": [{"node": "out", "filename": "Final", "format": "PNG8"}],
+        },
+        tpls,
+        g3_cfg,
+    )
+    box = today_dir(cfg)
+    src = write_terrain(doc, box / "combine_tool_v001.terrain", cfg=cfg)
+
+    with pytest.raises(GaeaError) as exc_missing:
+        edit_graph("combine_colors", str(src), node="BaseCol", params={})
+    assert exc_missing.value.code == "bad_mixer_layers"
+
+    with pytest.raises(GaeaError) as exc_unknown:
+        edit_graph(
+            "combine_colors",
+            str(src),
+            node="BaseCol",
+            params={"layers": [{"layer_id": "NoSuchNode"}]},
+        )
+    assert exc_unknown.value.code == "unknown_node_ref"
+
+    # Original file remains untouched on error.
+    assert len(nodes(read_terrain(src))) == 6
+
+    out = edit_graph(
+        "combine_colors",
+        str(src),
+        node="BaseCol",
+        to="FinalOut",
+        name="RockBlend",
+        params={
+            "layers": [
+                {"layer_id": "LayerCol", "mask_id": "SlopeMask", "blending": 0.75},
+                {"layer_id": "TopCol", "blending": 0.4, "mode": "Multiply"},
+            ]
+        },
+    )
+    assert "chained 2 Combine node(s): " in out and "RockBlend_1" in out and "RockBlend_2" in out
+    assert "->" in out
+
+    v2_path = box / "combine_tool_v002.terrain"
+    v2 = read_terrain(v2_path)
+    issues = validator.validate(v2, g3_cfg, tpls, for_build=True)
+    assert not [i for i in issues if i.level == "error"], issues
+    combines = [n for n in nodes(v2).values() if n.get("Name", "").startswith("RockBlend_")]
+    assert len(combines) == 2

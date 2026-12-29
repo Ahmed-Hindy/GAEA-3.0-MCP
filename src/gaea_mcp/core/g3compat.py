@@ -23,10 +23,22 @@ ALIASES = {"Flow": "FlowMap", "Math": "MathX"}
 DISPLAY_NAMES = {native: gui for gui, native in ALIASES.items()}
 ALIASES["TriplanarDisplace"] = "TriplanarDisplacement"
 UNAVAILABLE = {
-    "CutNoise": "Swarm 3.0.0.3000 rejects CutNoise. Bake the noise in Gaea and use Import.",
-    "FileSequence": "Swarm rejects FileSequence. Use Import with the path to one specific frame.",
-    "Pond": "Swarm rejects Pond. Use an imported heightfield or author the pond in Gaea.",
-    "SpectralEmbedder": "Swarm rejects this hidden node. Bake its result in Gaea and use Import.",
+    "CutNoise": (
+        "Unregistered in Swarm 3.0.0.3000 node factory (key not present in dictionary). "
+        "Bake the noise in Gaea and use Import."
+    ),
+    "FileSequence": (
+        "Unregistered in Swarm 3.0.0.3000 node factory (key not present in dictionary). "
+        "Use Import with the path to one specific frame."
+    ),
+    "Pond": (
+        "Unregistered in Swarm 3.0.0.3000 node factory (key not present in dictionary). "
+        "Use an imported heightfield or author the pond in Gaea."
+    ),
+    "SpectralEmbedder": (
+        "Unregistered in Swarm 3.0.0.3000 node factory (key not present in dictionary). "
+        "Bake its result in Gaea and use Import."
+    ),
     "Macro": "A Macro needs an installed definition and its ID. Use files list_macros and a saved graph.",
     "MacroName": "This is a macro placeholder. Use a saved graph with a defined macro.",
 }

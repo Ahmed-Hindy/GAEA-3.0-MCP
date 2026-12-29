@@ -18,7 +18,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from ..config import get_config
-from ..core import bake, views
+from ..core import bake, mixer, views
 from ..core import features as ft
 from ..core import graph as g
 from ..core import graph_ops as ops
@@ -68,6 +68,7 @@ GraphAction = Literal[
     "reorder_modifiers",
     "set_expression",
     "insert_chokepoint",
+    "combine_colors",
 ]
 ACTIONS = " | ".join(GraphAction.__args__)  # type: ignore[attr-defined]
 NOTE_GAP = 260.0  # a note without a position is put this far above the node or the graph
@@ -343,6 +344,28 @@ def edit_graph(
         done = f"{views.label(target)}: " + (", ".join(changed) or "no change")
     elif action == "auto_layout":
         done = f"laid out {g.auto_layout(doc)} nodes"
+    elif action == "combine_colors":
+        if not isinstance(params, dict) or not isinstance(params.get("layers"), list):
+            raise GaeaError(
+                "bad_mixer_layers",
+                "combine_colors requires params={'layers': [...]}",
+                "pass params={'layers': [{'layer_id': '...', 'mask_id': '...', 'blending': 1.0}]}",
+            )
+        created, warnings = mixer.apply_combine_color_chain(
+            doc,
+            templates,
+            need(node, "node", action),
+            params["layers"],
+            name_prefix=name or "ColorBlend",
+            to_ref=to,
+            to_port=to_port,
+        )
+        labels = ", ".join(views.label(n) for n in created)
+        done = f"chained {len(created)} Combine node(s): {labels}"
+        if to is not None:
+            consumer = g.find_node(doc, to)
+            into = to_port or g.primary_port(consumer, "In")
+            done += f" -> {consumer['Id']}.{into}"
     else:
         done = feature(
             doc,
@@ -396,7 +419,10 @@ def register(mcp: MCPServer) -> None:
         params: Annotated[
             dict[str, Any] | None,
             Field(
-                description="parameters, GUI name or JSON key -> value; set_expression: -> expression text"
+                description=(
+                    "parameters, GUI name or JSON key -> value; set_expression: -> expression text; "
+                    'combine_colors: {"layers": [...]}'
+                )
             ),
         ] = None,
         name: Annotated[
