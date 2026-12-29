@@ -45,7 +45,7 @@ from .sandbox import (
     target_dir,
 )
 from .serializer import glob_escape, read_terrain
-from .swarm import ACTIVE, JOB_FILE, SIDE_FILES, get_manager
+from .swarm import ACTIVE, BUILD_ARTIFACTS_DIR, JOB_FILE, SIDE_FILES, get_manager
 from .views import output_kinds
 
 log = logging.getLogger("gaea_mcp.housekeeping")
@@ -430,7 +430,10 @@ def build_files(build: Path) -> list[Path]:
     return sorted(
         p
         for p in build.rglob("*")
-        if p.is_file() and p.name not in SIDE_FILES and p.suffix.lower() != ".terrain"
+        if p.is_file()
+        and p.name not in SIDE_FILES
+        and p.suffix.lower() != ".terrain"
+        and not any(part.lower() == BUILD_ARTIFACTS_DIR for part in p.relative_to(build).parts)
     )
 
 

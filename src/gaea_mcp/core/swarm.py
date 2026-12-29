@@ -210,6 +210,8 @@ def build_copy(
     asset_obj = doc["Assets"]["$values"][0]
     build = asset_obj["BuildDefinition"]
     bd.put(build, Destination=str(buildpath))
+    if bd.nested(build) and bd.get(build, "Type") == "Hybrid":
+        bd.put(build, Type="Standard")  # Hybrid buckets each hold the whole terrain (features.set_tiled)
     if bd.is_tiled(build):
         if bd.get(build, "PreserveTiledCache") is None:
             bd.put(build, PreserveTiledCache=False)
@@ -593,8 +595,7 @@ class JobManager:
                 resolution=job.resolution if src_tiled else None,
             )
             if src_tiled:
-                # Swarm's --Resolution flag accepts at most 16384 and overrides Hybrid tiled sizing;
-                # build_copy already wrote the target tiled Sizing into .build.terrain.
+                # --Resolution overrides the tile sizes; build_copy wrote them into .build.terrain.
                 cli_resolution = None
         else:
             terrain = Path(job.terrain)

@@ -185,8 +185,8 @@ def start_builds(
         if cfg.major >= 3:
             notes.append(
                 "Gaea 3 Swarm (3.0.0.3000): headless --Region builds have an upstream Swarm bug that "
-                "ignores region offsets and may skip non-terminal exports; prefer tiled builds "
-                "(settings set_build tiles=4 tiled=true)"
+                "ignores region offsets and may skip non-terminal exports: check the picture, or build the "
+                "region in Gaea"
             )
     elif profile:
         profiles = asset(doc).get("BuildProfiles", {})
@@ -209,16 +209,20 @@ def start_builds(
         swarm_resolution = resolution
     check_resolution(resolution)
     assert resolution is not None
-    if (
-        action != "region"
-        and resolution > ft.MAX_SINGLE_RESOLUTION
-        and not bd.is_tiled(asset(doc)["BuildDefinition"])
-    ):
+    if resolution > ft.MAX_RESOLUTION:
         raise GaeaError(
-            "resolution_requires_tiled",
-            f"{resolution} px exceeds Gaea's {ft.MAX_SINGLE_RESOLUTION} px single-image limit",
-            "enable tiled output first: settings set_build resolution=32768 tiles=4 tiled=true",
+            "resolution_too_high",
+            f"{resolution} px is above the {ft.MAX_RESOLUTION} px Swarm builds correctly",
+            f"pass resolution={ft.MAX_RESOLUTION} or lower (more needs Hybrid, which repeats the terrain)",
         )
+    definition = asset(doc)["BuildDefinition"]
+    if action != "region" and not profile and bd.is_tiled(definition):
+        tiles = bd.get(definition, "NumberOfTiles") or 2
+        if resolution // tiles < ft.MIN_TILE:
+            notes.append(
+                f"tiles: {resolution // ft.MIN_TILE} per side in this build, not {tiles}: a tile has at "
+                f"least {ft.MIN_TILE} px"
+            )
     if resolution >= CONFIRM_FROM and action != "region":
         question = _big_question(action, file, resolution, profile, count, values)
         if not must_confirm(answer, question or f"Build {path.name} at {resolution} px", confirm):
@@ -551,8 +555,8 @@ def register(mcp: MCPServer) -> None:
             int | None,
             Field(
                 ge=0,
-                le=262144,
-                description="512..16384 (up to 262144 when tiled); default: draft (1024); 0 = file's own",
+                le=16384,
+                description="512, 1024, 2048 …; default: draft (1024); 0 = the file's own",
             ),
         ] = None,
         seed: Annotated[int | None, Field(ge=0, le=2147483647, description="mutation seed")] = None,
@@ -616,7 +620,7 @@ def register(mcp: MCPServer) -> None:
         ] = None,
         resolution: Annotated[
             int | None,
-            Field(ge=512, le=262144, description="estimate: default the file's own"),
+            Field(ge=512, le=16384, description="estimate: default the file's own"),
         ] = None,
     ) -> str:
         """Build jobs: status, cancel, queue, outputs (files), report (node log), estimate (time, size)."""
