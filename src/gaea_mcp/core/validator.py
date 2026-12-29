@@ -118,9 +118,15 @@ def validate(
         if kind == "Mixer" and cfg.major >= 3:
             warn(
                 "mixer_swarm",
-                f"{label}: Gaea 3.0.0.3000 Swarm can return the base color unchanged",
-                "compare the output to In before relying on the mix",
+                f"{label}: Gaea 3.0.0.3000 Swarm returns In unchanged, whatever the layers (use Combine)",
+                "one Combine per layer: base to In, layer to Input2, mask to Mask, Ratio 1",
             )
+            if any("Mask" in (node.get(f"Layer{i}") or {}) for i in range(1, MIXER_LAYERS + 1)):
+                warn(
+                    "mixer_layer_mask",
+                    f"{label}: a layer's Mask key belongs to Gaea 2; Gaea 3 has no such setting",
+                    "wire a mask to the layer's MaskN port",
+                )
         if node.get("StateOverride") == "Baked" and cfg.major >= 3:
             warn(
                 "baked_node_swarm",

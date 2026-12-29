@@ -9,6 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import numpy as np
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from PIL import Image
@@ -161,8 +162,68 @@ async def run(session: ClientSession) -> None:
     assert text.startswith("3 builds"), text
     text = await call("preview", "compare", job=alpine, others=[volcano], output="Height")
     assert "B - A" in text and "volume" not in text and "different scales" in text, text
+    await check_mixer(call)
     assert used == tools, tools - used
     print(len(used), "MCP tools exercised")
+
+
+async def check_mixer(call) -> None:
+    """Red base, green layer: Combine must mix them by the mask; Mixer is known to return the base."""
+    from gaea_mcp.core.imaging import load_image
+
+    def flat(ident: str, color: list[float]) -> dict:
+        return {
+            "id": ident,
+            "type": "Colorize",
+            "name": ident,
+            "params": {"Mode": "Flat", "Swatch": color, "Mask": "None"},
+        }
+
+    names = ("base", "layer", "mask", "combine", "mixer")
+    spec = {
+        "name": "mix",
+        "nodes": [
+            {"id": "m", "type": "Mountain", "params": {"Seed": 123}},
+            flat("base", [0.8, 0.05, 0.05]),
+            flat("layer", [0.05, 0.8, 0.05]),
+            {"id": "mask", "type": "Slope", "params": {"Range": [20.0, 90.0], "Falloff": 6.0}},
+            {"id": "combine", "type": "Combine", "params": {"Ratio": 1.0}},
+            {"id": "mixer", "type": "Mixer"},
+        ],
+        "edges": [
+            {"from": "m", "to": "base"},
+            {"from": "m", "to": "layer"},
+            {"from": "m", "to": "mask"},
+            {"from": "base", "to": "combine"},
+            {"from": "layer", "to": "combine", "to_port": "Input2"},
+            {"from": "mask", "to": "combine", "to_port": "Mask"},
+            {"from": "base", "to": "mixer"},
+            {"from": "m", "to": "mixer", "to_port": "Terrain"},
+            {"from": "layer", "to": "mixer", "to_port": "Layer15"},
+        ],
+        "exports": [{"node": n, "filename": n, "format": "PNG16"} for n in names],
+    }
+    await call("create", "from_spec", spec=spec, detail=True)
+    start = await call("build", "start", file="mix", resolution=512)
+    assert "use Combine" in start, start
+    job = re.search(r"job (\S+):", start)[1]
+    for _ in range(240):
+        await asyncio.sleep(0.5)
+        status = await call("jobs", "status", job=job, detail=True)
+        if status["state"] not in ("queued", "running"):
+            break
+    assert status["state"] == "done", status
+    files = (await call("jobs", "outputs", job=job, detail=True))["files"]
+    found = {Path(p).stem.removesuffix("_Out"): load_image(p).data for p in files}
+    mask = np.atleast_3d(found["mask"])[..., :1]
+    assert mask.min() < 0.1 and mask.max() > 0.9, "the mask selects nothing"
+    wanted = found["base"] * (1 - mask) + found["layer"] * mask
+    assert np.abs(found["combine"] - wanted).max() < 0.01
+    print("Combine PASS: mixes by the mask", flush=True)
+    if np.abs(found["mixer"] - found["base"]).max() < 0.01:
+        print("Mixer: still returns the base color (known Swarm defect, mixer_swarm)", flush=True)
+    else:
+        print("Mixer: NOW CHANGES THE COLOR. Check it, then review the mixer_swarm warning", flush=True)
 
 
 async def main():

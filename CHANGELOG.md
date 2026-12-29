@@ -3,6 +3,16 @@
 **GAEA 3.0 - MCP** — Gaea 3.0 port & v2.x development by **Jérôme Le Gousse** (JLG-WOCFR-DEV).
 Original Gaea 2 creator: Thilothaman Viswesvaran — thiloth.studio@gmail.com.
 
+## Unreleased
+
+- **Mixer checked on Swarm 3.0.0.3000: it has no effect.** About 30 settings, layer 15 and Gaea's own example
+  all return the base color, with or without `--IgnoreCache` and `--SafeMode`. The one exception is
+  `ShowSimplified`, which gives a uniform grey. A Mixer fed with heights instead of colors failed its build.
+  The `mixer_swarm` warning now says so, also when a build starts, and gives the replacement: one `Combine`
+  per layer with a mask and `Ratio` 1, measured within 0.4% of the expected mix. `scripts/check_g3_mcp.py`
+  repeats both checks and reports a Gaea version that fixes Mixer.
+- New warning `mixer_layer_mask`: the `Mask` key of a Mixer layer belongs to Gaea 2 and does not exist in Gaea 3.
+
 ## 2.6.0 — 2026-12-23
 
 - **The PC stays awake during a build.** Windows counts a computing PC with nobody at the keyboard as idle, and

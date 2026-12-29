@@ -440,8 +440,10 @@ Python 3.11 or newer (uv installs it for you).
 - **No live control of the open Gaea window**: the server works on files and headless builds. Open a
   result with `files open_in_gaea`.
 - **Mixer** supports up to 15 layers (`Layer1`..`Layer15`) with blend modes, visibility, order, and
-  duplicate-port validation. On Gaea 3.0.0.3000, Swarm can return the base `In` color unchanged for
-  Mixer builds (even on Gaea's own Mixer example); the validator warns (`mixer_swarm`). Parameter
+  duplicate-port validation. On Gaea 3.0.0.3000, Swarm returns the base `In` color unchanged for
+  Mixer builds, whatever the layers (even on Gaea's own Mixer example); the validator warns
+  (`mixer_swarm`). Use one `Combine` per layer instead: base to `In`, layer to `Input2`, mask to
+  `Mask`, `Ratio` 1. The Mixer in the open Gaea window was not tested. Parameter
   ranges are available for a subset of Gaea 3 settings. Parameters never seen in a saved file are
   accepted with an "unverified key" warning.
 - Swarm builds powers of two from 512 px up.
