@@ -15,7 +15,7 @@ import pytest
 from gaea_mcp import config as config_module
 from gaea_mcp import setup
 from gaea_mcp.core import builddef as bd
-from gaea_mcp.core import formats, g3compat, swarm
+from gaea_mcp.core import formats, g3compat, housekeeping, swarm
 from gaea_mcp.core.catalog import Catalog
 from gaea_mcp.core.graph import add_node, new_port
 from gaea_mcp.core.skeleton import file_major, is_gaea3, new_terrain, nodes
@@ -293,7 +293,7 @@ def test_gaea3_build_writes_a_copy_that_points_at_the_build_folder(tmp_path: Pat
     assert copy.parent == tmp_path / "build"
 
 
-def test_gaea3_tiled_build_settings_up_to_256k(cfg, g3_cfg) -> None:
+def test_gaea3_tiled_settings_keep_one_bucket(cfg, g3_cfg, tmp_path: Path) -> None:
     from gaea_mcp.core import features as ft
     from gaea_mcp.core.errors import GaeaError
     from gaea_mcp.core.sandbox import today_dir
@@ -302,39 +302,27 @@ def test_gaea3_tiled_build_settings_up_to_256k(cfg, g3_cfg) -> None:
 
     box = today_dir(cfg)
     src = write_terrain(new_terrain(g3_cfg), box / "canyon_tiled_g3_v001.terrain", cfg=cfg)
+    out = edit_settings("set_build", str(src), resolution=16384, tiles=8, tiled=True)
+    assert "16384 px, 8 tiles of 2048" in out and ", tiled" in out
+    doc = read_terrain(box / "canyon_tiled_g3_v002.terrain")
+    build = bd.definition(doc)
+    assert build["Mode"] == {"Type": "Standard"}  # Hybrid repeats the terrain in every bucket
+    assert build["Output"]["Type"] == "CroppedTiles"
+    assert build["Sizing"]["BucketResolution"] == build["Sizing"]["Resolution"] == 16384
+    with pytest.raises(GaeaError, match="32768"):
+        ft.set_resolution(doc, 32768)
 
-    with pytest.raises(GaeaError) as exc_info:
-        edit_settings("set_build", str(src), resolution=32768)
-    assert exc_info.value.code == "resolution_requires_tiled"
+    # a file saved as Hybrid in Gaea is built as Standard; its own copy is not changed
+    bd.put(build, Type="Hybrid", HybridSubdivision="Balanced", BucketResolution=2048)
+    saved = write_terrain(doc, box / "hybrid_g3_v001.terrain", cfg=cfg)
+    copied = bd.definition(read_terrain(swarm.build_copy(saved, tmp_path / "b", resolution=1024)))
+    assert copied["Mode"]["Type"] == "Standard"
+    assert copied["Sizing"]["BucketResolution"] == copied["Sizing"]["Resolution"] == 1024
+    assert copied["Tiles"]["CountPerAxis"] == 4 and copied["Tiles"]["Resolution"] == 256
+    assert bd.get(bd.definition(read_terrain(saved)), "Type") == "Hybrid"
 
-    out = edit_settings(
-        "set_build", str(src), resolution=32768, tiles=4, tiled=True, hybrid_subdivision="Balanced"
-    )
-    assert "32768 px, 4 tiles of 8192" in out and "tiled (Balanced)" in out
-    v2 = box / "canyon_tiled_g3_v002.terrain"
-    doc2 = read_terrain(v2)
-    bdef = bd.definition(doc2)
-    assert bd.is_tiled(bdef)
-    assert bdef["Mode"] == {"Type": "Hybrid", "HybridSubdivision": "Balanced"}
-    assert bdef["Output"]["Type"] == "CroppedTiles"
-    assert bdef["Sizing"]["Resolution"] == 32768
-    assert bdef["Sizing"]["BucketResolution"] == 8192
-    assert bdef["Tiles"]["Resolution"] == 8192
-    assert bdef["Tiles"]["CountPerAxis"] == 4
-    assert bdef["Runtime"]["PreserveTiledCache"] is False
-
-    with pytest.raises(GaeaError) as tile_err:
-        ft.set_tiles(doc2, 1)
-    assert tile_err.value.code == "tile_too_large"
-
-    out3 = edit_settings("set_build", str(v2), resolution=4096, tiled=False)
-    assert "4096 px" in out3 and ", tiled" not in out3
-    doc3 = read_terrain(box / "canyon_tiled_g3_v003.terrain")
-    bdef3 = bd.definition(doc3)
-    assert not bd.is_tiled(bdef3)
-    assert bdef3["Mode"] == {"Type": "Standard"}
-    assert bdef3["Output"]["Type"] == "SingleImage"
-    assert bdef3["Sizing"]["BucketResolution"] == 4096
+    single = edit_settings("set_build", str(box / "canyon_tiled_g3_v002.terrain"), tiled=False)
+    assert ", tiled" not in single
 
 
 def test_gaea3_build_copy_populates_region_scope_and_filters_artifacts(tmp_path: Path, g3_cfg) -> None:
@@ -361,6 +349,7 @@ def test_gaea3_build_copy_populates_region_scope_and_filters_artifacts(tmp_path:
     tile_exr = bdir / "height_Out_y0_x0.exr"
     tile_exr.write_bytes(b"exr")
     assert swarm.list_outputs(bdir) == [tile_exr]
+    assert housekeeping.build_files(bdir) == [tile_exr]
     assert swarm.clean_build_artifacts(bdir, preserve=True) == 0
     assert (bdir / ".BuildArtifacts").is_dir()
     assert swarm.clean_build_artifacts(bdir, preserve=False) == 5

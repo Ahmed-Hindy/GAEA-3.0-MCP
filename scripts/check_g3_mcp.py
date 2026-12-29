@@ -163,6 +163,7 @@ async def run(session: ClientSession) -> None:
     text = await call("preview", "compare", job=alpine, others=[volcano], output="Height")
     assert "B - A" in text and "volume" not in text and "different scales" in text, text
     await check_mixer(call)
+    await check_tiles(call)
     assert used == tools, tools - used
     print(len(used), "MCP tools exercised")
 
@@ -224,6 +225,38 @@ async def check_mixer(call) -> None:
         print("Mixer: still returns the base color (known Swarm defect, mixer_swarm)", flush=True)
     else:
         print("Mixer: NOW CHANGES THE COLOR. Check it, then review the mixer_swarm warning", flush=True)
+
+
+async def check_tiles(call) -> None:
+    """The tiles put back together are the picture of a normal build (names and sizes are not enough)."""
+    from gaea_mcp.core.imaging import load_image
+
+    async def build(name: str) -> dict[str, np.ndarray]:
+        start = await call("build", "start", file=name, resolution=1024)
+        job = re.search(r"job (\S+):", start)[1]
+        for _ in range(240):
+            await asyncio.sleep(0.5)
+            status = await call("jobs", "status", job=job, detail=True)
+            if status["state"] not in ("queued", "running"):
+                break
+        assert status["state"] == "done", status
+        files = (await call("jobs", "outputs", job=job, detail=True))["files"]
+        return {Path(p).stem: load_image(p).data for p in files}
+
+    spec = {
+        "name": "tiled",
+        "nodes": [{"id": "m", "type": "Mountain", "params": {"Seed": 123}}],
+        "edges": [],
+        "exports": [{"node": "m", "filename": "H", "format": "PNG16"}],
+    }
+    await call("create", "from_spec", spec=spec, detail=True)
+    (whole,) = (await build("tiled")).values()
+    await call("settings", "set_build", file="tiled", tiles=2, tiled=True)
+    tiles = await build("tiled")
+    assert len(tiles) == 4, list(tiles)
+    joined = np.block([[tiles[f"H_Out_y{y}_x{x}"] for x in range(2)] for y in range(2)])
+    assert joined.shape == whole.shape and np.abs(joined - whole).max() < 0.001
+    print("tiles PASS: identical to the normal build", flush=True)
 
 
 async def main():
