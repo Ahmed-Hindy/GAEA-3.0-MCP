@@ -176,7 +176,10 @@ def build_coverage_report(
     Returns:
         Dict with ``"summary"`` counts and ``"nodes"`` per-node verification entries.
     """
-    check_data = _load_g3_check() if g3_check is None else g3_check
+    if gaea_major >= 3:
+        check_data = _load_g3_check() if g3_check is None else g3_check
+    else:
+        check_data = {}
     checked_nodes: dict[str, str] = check_data.get("nodes") or {}
     checked_schema: dict[str, str] = check_data.get("schema_nodes") or {}
 
@@ -189,6 +192,7 @@ def build_coverage_report(
     }
     templated = 0
     build_verified = 0
+    seen_in_example = 0
     known_swarm_noop = 0
     unavailable = 0
     params_mapped = 0
@@ -208,10 +212,9 @@ def build_coverage_report(
         if not has_template:
             source = "none"
             writable_readable = False
-            build_status = (
-                EDGE_NODE_STATUS[gui_name]["status"] if gui_name in EDGE_NODE_STATUS else "missing_template"
-            )
-            measured_effect = "unavailable" if gui_name in EDGE_NODE_STATUS else "untested"
+            is_edge = gaea_major >= 3 and gui_name in EDGE_NODE_STATUS
+            build_status = EDGE_NODE_STATUS[gui_name]["status"] if is_edge else "missing_template"
+            measured_effect = "unavailable" if is_edge else "untested"
             mapped_p = 0
             unmapped_params: dict[str, dict[str, str]] = {}
             unavailable += 1
@@ -230,22 +233,19 @@ def build_coverage_report(
 
             if checked_nodes.get(saved_type) == "ok" or checked_schema.get(saved_type) == "ok":
                 build_status = "ok"
+                build_verified += 1
             elif tpl.instances > 0:
-                build_status = "ok"
-            elif saved_type in EDGE_NODE_STATUS:
+                build_status = "seen_in_example"
+                seen_in_example += 1
+            elif gaea_major >= 3 and saved_type in EDGE_NODE_STATUS:
                 build_status = EDGE_NODE_STATUS[saved_type]["status"]
             else:
                 build_status = "untested"
 
-            if build_status == "ok":
-                build_verified += 1
-
             if gaea_major >= 3 and saved_type == "Mixer":
                 measured_effect = "known_swarm_noop"
                 known_swarm_noop += 1
-            elif build_status == "ok":
-                measured_effect = "verified"
-            elif saved_type in EDGE_NODE_STATUS:
+            elif gaea_major >= 3 and saved_type in EDGE_NODE_STATUS:
                 measured_effect = "unavailable"
             else:
                 measured_effect = "untested"
@@ -288,6 +288,7 @@ def build_coverage_report(
             "templated": templated,
             "missing_templates": len(catalog.nodes) - templated,
             "build_verified": build_verified,
+            "seen_in_example": seen_in_example,
             "known_swarm_noop": known_swarm_noop,
             "unavailable": unavailable,
             "params_mapped": params_mapped,

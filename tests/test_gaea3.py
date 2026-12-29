@@ -1277,10 +1277,75 @@ def test_catalog_verifiable_coverage_matrix_and_unmapped_qualification() -> None
     for en in ("CutNoise", "FileSequence", "Pond", "SpectralEmbedder"):
         if en in by_name and not by_name[en]["has_template"]:
             assert by_name[en]["build_status"] == "unregistered_in_swarm"
+            assert by_name[en]["measured_effect"] == "unavailable"
+
+    # Deterministic synthetic catalog tests all 3 coverage fixes even without a live Nodes.json.
+    from gaea_mcp.core.catalog import Catalog, Node
+    from gaea_mcp.core.templates import NodeTemplate, Templates
+
+    def _syn_tpl(name: str, instances: int) -> NodeTemplate:
+        return NodeTemplate(
+            name=name,
+            json_type=f"QuadSpinner.Gaea.Nodes.{name}, Gaea.Nodes",
+            version=None,
+            key_order=(),
+            param_keys=(),
+            ports=(("Out", "PrimaryOut"),),
+            instances=instances,
+            params={},
+            lookup={},
+            port_names=frozenset({"Out"}),
+        )
+
+    syn_cat = Catalog(
+        nodes={
+            n: Node(name=n, description="", params=())
+            for n in ("Mountain", "Slope", "Mixer", "CutNoise")
+        },
+        examples_dir=Path("."),
+    )
+    syn_tpls = Templates(
+        nodes={
+            "Mountain": _syn_tpl("Mountain", 3),
+            "Slope": _syn_tpl("Slope", 2),
+            "Mixer": _syn_tpl("Mixer", 1),
+        },
+        modifiers={},
+        node_tail=(),
+        port_keys=(),
+        meta={},
+    )
+
+    synthetic = coverage.build_coverage_report(
+        syn_cat, syn_tpls, g3_check={"nodes": {"Mountain": "ok"}, "schema_nodes": {}}, gaea_major=3
+    )
+    syn_by_name = {e["name"]: e for e in synthetic["nodes"]}
+    assert synthetic["summary"]["build_verified"] == 1
+    assert synthetic["summary"]["seen_in_example"] == 2
+    assert syn_by_name["Mountain"]["build_status"] == "ok"
+    assert syn_by_name["Mountain"]["measured_effect"] == "untested"
+    assert syn_by_name["Slope"]["build_status"] == "seen_in_example"
+    assert syn_by_name["Slope"]["measured_effect"] == "untested"
+    assert syn_by_name["Mixer"]["build_status"] == "seen_in_example"
+    assert syn_by_name["Mixer"]["measured_effect"] == "known_swarm_noop"
+    assert syn_by_name["CutNoise"]["build_status"] == "unregistered_in_swarm"
+    assert syn_by_name["CutNoise"]["measured_effect"] == "unavailable"
+
+    # g3_baseline_check.json must only apply on Gaea 3+.
+    g2_report = coverage.build_coverage_report(
+        syn_cat, syn_tpls, g3_check={"nodes": {"Mountain": "ok"}, "schema_nodes": {}}, gaea_major=2
+    )
+    g2_by_name = {e["name"]: e for e in g2_report["nodes"]}
+    assert g2_report["summary"]["build_verified"] == 0
+    assert g2_report["summary"]["seen_in_example"] == 3
+    assert g2_by_name["Mountain"]["build_status"] == "seen_in_example"
+    assert g2_by_name["Mixer"]["measured_effect"] == "untested"
+    assert g2_by_name["CutNoise"]["build_status"] == "missing_template"
+    assert g2_by_name["CutNoise"]["measured_effect"] == "untested"
 
     lines = _coverage(c, tpls, None, None, detail=False)
     assert 1 <= len(lines) <= 15
-    assert "coverage:" in lines[0] and "params:" in lines[1]
+    assert "coverage:" in lines[0] and "seen-in-example" in lines[0] and "params:" in lines[1]
 
     raw_json = _coverage(c, tpls, "Mixer", None, detail=True)
     parsed = json.loads(raw_json[0])
