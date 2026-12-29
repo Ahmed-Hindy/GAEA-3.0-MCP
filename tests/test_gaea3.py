@@ -741,3 +741,93 @@ def test_v30_gui_feasibility_audit_report_and_tool(tmp_path: Path, g3_cfg) -> No
     reply = asyncio.run(_call())
     assert "v3.0 GUI feasibility audit" in reply
     assert len(reply.splitlines()) <= 15
+
+
+def test_native_macro_archive_validation_and_inspection(tmp_path: Path, g3_cfg) -> None:
+    import zipfile
+
+    from gaea_mcp.core import native_macro
+    from gaea_mcp.tools.files import inspect_macro
+
+    def _write_macro(path: Path, meta: dict, data: bytes = b"payload", extra: list[tuple[str, bytes]] = ()):
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("metadata.json", json.dumps(meta))
+            if data is not None:
+                zf.writestr("data.bin", data)
+            for name, content in extra:
+                zf.writestr(name, content)
+
+    # Zip-slip archive is rejected.
+    bad_zip = tmp_path / "zipslip.macro"
+    _write_macro(
+        bad_zip,
+        {"Id": "m-bad", "Name": "Evil"},
+        extra=[("../evil.bin", b"boom")],
+    )
+    bad_info = native_macro.validate_native_macro(bad_zip, g3_cfg)
+    assert not bad_info["valid"]
+    assert any("unsafe" in e for e in bad_info["errors"])
+
+    # Missing data.bin and missing Id/Name are rejected.
+    no_bin = tmp_path / "nobin.macro"
+    with zipfile.ZipFile(no_bin, "w") as zf:
+        zf.writestr("metadata.json", json.dumps({"Id": "m-nobin", "Name": "NoBin"}))
+    assert not native_macro.validate_native_macro(no_bin, g3_cfg)["valid"]
+
+    no_id = tmp_path / "noid.macro"
+    _write_macro(no_id, {"Description": "missing id and name"})
+    assert not native_macro.validate_native_macro(no_id, g3_cfg)["valid"]
+
+    # Valid .macro with real MacroMetadata fields reports no fabricated ports/variables.
+    macro_dir = g3_cfg.gaea_path / "Data" / "Macros"
+    macro_dir.mkdir(parents=True, exist_ok=True)
+    # A corrupt installed .macro whose metadata.json is a JSON list must not break inspecting others.
+    bad_installed = macro_dir / "broken_list.macro"
+    with zipfile.ZipFile(bad_installed, "w") as zf:
+        zf.writestr("metadata.json", json.dumps(["not", "a", "dict"]))
+        zf.writestr("data.bin", b"x")
+    dep_path = macro_dir / "helper.macro"
+    _write_macro(dep_path, {"Id": "macro-dep-1", "Name": "Helper", "Version": "1.0", "GaeaVersion": "3.0.0"})
+
+    valid_path = tmp_path / "canyon.macro"
+    _write_macro(
+        valid_path,
+        {
+            "Id": "macro-canyon-001",
+            "Name": "CanyonKit",
+            "Author": "Test",
+            "URL": "https://example.com",
+            "Version": "1.2",
+            "Source": "User",
+            "GaeaVersion": "3.0.0.3000",
+            "Description": "Test canyon macro",
+            "SearchString": "canyon",
+            "DependentMacros": ["macro-dep-1", "macro-missing-99"],
+        },
+    )
+    info = native_macro.validate_native_macro(valid_path, g3_cfg)
+    assert info["valid"] is True
+    assert info["id"] == "macro-canyon-001"
+    assert info["name"] == "CanyonKit"
+    assert info["author"] == "Test"
+    assert info["url"] == "https://example.com"
+    assert info["source"] == "User"
+    assert info["searchstring"] == "canyon"
+    assert info["missing_dependencies"] == ["macro-missing-99"]
+    assert info["in_gaea_folder"] is False
+    assert "ports" not in info and "variables" not in info
+
+    # GaeaVersion newer than installed reports version_compatible=False and a clear warning.
+    future_path = tmp_path / "future.macro"
+    _write_macro(
+        future_path,
+        {"Id": "macro-future", "Name": "Future", "GaeaVersion": "9.0.0.0"},
+    )
+    f_info = native_macro.validate_native_macro(future_path, g3_cfg)
+    assert f_info["version_compatible"] is False
+    assert any("9.0.0.0" in w for w in f_info["warnings"])
+
+    # files.inspect_macro returns the validated JSON for .macro archives.
+    inspected = json.loads(inspect_macro(str(valid_path)))
+    assert inspected["kind"] == "native" and inspected["valid"] is True
+    assert inspected["id"] == "macro-canyon-001"
