@@ -8,6 +8,7 @@ in pure Python (``< 5 ms``) so AI lookdev sweeps only pay ``husk.exe`` render ti
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import time
 from pathlib import Path
@@ -55,6 +56,30 @@ def write_overrides_usda_fast(
         for k, v in (overrides or {}).items()
         if v is not None and (k in COLOR_PARMS or k in FLOAT_PARMS)
     ]
+    for pname, val in parm_entries:
+        if pname in COLOR_PARMS:
+            valid_rgb = (
+                isinstance(val, list | tuple)
+                and len(val) == 3
+                and all(
+                    isinstance(c, int | float) and not isinstance(c, bool) and math.isfinite(float(c))
+                    for c in val
+                )
+            )
+            if not valid_rgb:
+                raise GaeaError(
+                    "bad_lookdev_param",
+                    f"lookdev param {pname} needs 3 finite numbers [r, g, b], got {val!r}",
+                    "pass [r, g, b] floats",
+                )
+        elif not (
+            isinstance(val, int | float) and not isinstance(val, bool) and math.isfinite(float(val))
+        ):
+            raise GaeaError(
+                "bad_lookdev_param",
+                f"lookdev param {pname} needs a finite number, got {val!r}",
+                "pass a finite float",
+            )
     tree: dict[str, Any] = {}
     if parm_entries:
         for mpath in material_paths:

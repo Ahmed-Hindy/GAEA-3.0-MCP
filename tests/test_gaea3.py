@@ -634,6 +634,19 @@ def test_insert_lookdev_gates_adds_macro_and_erosion_gates(g3_cfg) -> None:
     actions2, _ = gates.insert_lookdev_gates(doc, tpls)
     assert all("already present" in a for a in actions2)
 
+    # Custom-named downstream Gate is also recognized without inserting a duplicate ErosionGate
+    doc_c = new_terrain(g3_cfg)
+    m2 = add_node(doc_c, template("Mountain"))
+    e2 = add_node(doc_c, template("Erosion2"))
+    cg = add_node(doc_c, template("Gate"), name="MyCustomGate")
+    s2 = add_node(doc_c, template("Slope"))
+    g.connect(doc_c, m2["Id"], e2["Id"], "Out", "In")
+    g.connect(doc_c, e2["Id"], cg["Id"], "Out", "In")
+    g.connect(doc_c, cg["Id"], s2["Id"], "Out", "In")
+    actions_c, _ = gates.insert_lookdev_gates(doc_c, tpls)
+    assert any("already present" in a and "MyCustomGate" in a for a in actions_c)
+    assert not any(n.get("Name") == "ErosionGate" for n in nodes(doc_c).values())
+
 
 def test_lookdev_pure_python_override_usda_and_contact_sheet_stitch(tmp_path: Path) -> None:
     from PIL import Image
@@ -667,3 +680,15 @@ def test_lookdev_pure_python_override_usda_and_contact_sheet_stitch(tmp_path: Pa
     assert sheet.is_file()
     with Image.open(sheet) as im:
         assert im.size == (320, 214)
+
+    from gaea_mcp.core.errors import GaeaError
+
+    for bad in (
+        {"cliff_tint": [1.0, 0.5]},
+        {"cliff_tint": 0.5},
+        {"strata_strength": float("nan")},
+        {"strata_strength": "high"},
+    ):
+        with pytest.raises(GaeaError) as exc_info:
+            lookdev.write_overrides_usda_fast(tmp_path / "bad.usda", ["/World/Looks/m"], bad)
+        assert exc_info.value.code == "bad_lookdev_param"

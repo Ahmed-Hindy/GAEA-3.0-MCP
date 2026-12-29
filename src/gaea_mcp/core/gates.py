@@ -116,7 +116,7 @@ def insert_lookdev_gates(doc: dict[str, Any], templates: Any) -> tuple[list[str]
                 rec = port.get("Record")
                 if rec and rec.get("From") == sim_node["Id"] and rec.get("FromPort") == out_port:
                     other_kind = g.node_kind(other)
-                    if other_kind in GATE_KINDS and other.get("Name") == "ErosionGate":
+                    if other_kind in GATE_KINDS:
                         existing_gate = other
                     elif other_kind not in SIM_KINDS:
                         consumers.append((other, port))
