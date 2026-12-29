@@ -130,6 +130,8 @@ def _origin(build: Path, measured: scale.TerrainScale) -> dict[str, Any]:
 
 def _run(exe: Path, args: list[str], log: Path) -> None:
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    # Strip host ACES/OCIO config so --factory-startup always has Blender's built-in Non-Color/sRGB spaces.
+    env = {k: v for k, v in os.environ.items() if k.upper() != "OCIO"}
     with log.open("ab") as out:
         try:
             done = subprocess.run(  # noqa: S603 - list args, no shell
@@ -138,6 +140,7 @@ def _run(exe: Path, args: list[str], log: Path) -> None:
                 stdout=out,
                 stderr=subprocess.STDOUT,
                 timeout=TIMEOUT_S,
+                env=env,
                 creationflags=flags,
                 check=False,
             )

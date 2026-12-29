@@ -220,8 +220,8 @@ def _build_hero_height_mosaic(
     kept_xs: list[int],
     kept_ys: list[int],
     sample_res: int = 256,
-) -> tuple[Any, tuple[float, float, float, float]]:
-    """Assemble a coarse 0..1 hero height mosaic and compute world-space ``(x_min, x_max, z_min, z_max)``."""
+) -> Any:
+    """Assemble a coarse 0..1 hero height mosaic across a contiguous tile subset."""
     import numpy as np
 
     min_x, max_x = min(kept_xs), max(kept_xs)
@@ -231,13 +231,8 @@ def _build_hero_height_mosaic(
     tile_px = max(32, sample_res // max(cols, rows))
     mosaic = np.zeros((rows * tile_px, cols * tile_px), dtype=np.float32)
 
-    tile_w_m = 0.0
-    xs_m: list[float] = []
-    zs_m: list[float] = []
     for entry in entries:
         tx_i, ty_i = int(entry["x"]), int(entry["y"])
-        xs_m.append(float(entry["center_x_m"]))
-        zs_m.append(float(entry["center_z_m"]))
         loaded = imaging.load_image(entry["height"])
         arr = loaded.data if loaded.data.ndim == 2 else loaded.data.mean(axis=2)
         small = horizon._resample_f32(arr, tile_px)  # noqa: SLF001
@@ -245,17 +240,7 @@ def _build_hero_height_mosaic(
         c0 = (tx_i - min_x) * tile_px
         mosaic[r0 : r0 + tile_px, c0 : c0 + tile_px] = small
 
-    if len(set(xs_m)) > 1:
-        tile_w_m = (max(xs_m) - min(xs_m)) / (cols - 1)
-    elif len(set(zs_m)) > 1:
-        tile_w_m = (max(zs_m) - min(zs_m)) / (rows - 1)
-    bounds = (
-        min(xs_m) - tile_w_m * 0.5,
-        max(xs_m) + tile_w_m * 0.5,
-        min(zs_m) - tile_w_m * 0.5,
-        max(zs_m) + tile_w_m * 0.5,
-    )
-    return mosaic, bounds
+    return mosaic
 
 
 def make_scene(
@@ -309,9 +294,17 @@ def make_scene(
                 entry["color"] = stage_map(entry["color"])
             entry["masks"] = {k: stage_map(v) for k, v in entry["masks"].items()}
 
+    contiguous_x = len(kept_xs) == max(kept_xs) - min(kept_xs) + 1
+    contiguous_y = len(kept_ys) == max(kept_ys) - min(kept_ys) + 1
     horizon_info: dict[str, Any] | None = None
     if horizon_file:
-        hero_mosaic, _ = _build_hero_height_mosaic(entries, kept_xs, kept_ys)
+        if not (contiguous_x and contiguous_y):
+            raise GaeaError(
+                "non_contiguous_tiles",
+                f"Selected tiles x={kept_xs}, y={kept_ys} are not contiguous for horizon skirt generation",
+                "select a contiguous tile subset or omit horizon_file",
+            )
+        hero_mosaic = _build_hero_height_mosaic(entries, kept_xs, kept_ys)
         cx_min = min(float(e["center_x_m"]) for e in entries) - tile_w_m * 0.5
         cx_max = max(float(e["center_x_m"]) for e in entries) + tile_w_m * 0.5
         cz_min = min(float(e["center_z_m"]) for e in entries) - tile_w_m * 0.5
@@ -353,8 +346,6 @@ def make_scene(
         out_file.unlink(missing_ok=True)
 
     mesh = verified["mesh"]
-    contiguous_x = len(kept_xs) == max(kept_xs) - min(kept_xs) + 1
-    contiguous_y = len(kept_ys) == max(kept_ys) - min(kept_ys) + 1
     span_x_measured = float(verified["hf_span_x_m"]) if horizon_info else float(mesh["span_x_m"])
     span_z_measured = float(verified["hf_span_z_m"]) if horizon_info else float(mesh["span_z_m"])
     checks = {

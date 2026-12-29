@@ -983,6 +983,26 @@ def test_unreal_exporter_single_and_tiled_world_partition_checks(tmp_path: Path,
         unreal.export_unreal(bdir, tmp_path / "ue_bad", "canyon", tiles_x=[0], ue_tiled=False, cfg=cfg)
     assert exc_info.value.code == "non_square_tiles"
 
+    # Unpacked masks reported when > 8 layers are present
+    ten_masks = {f"m{i:02d}": np.full((16, 16), i / 10.0, dtype=np.float32) for i in range(10)}
+    packed10 = unreal._pack_masks(ten_masks, tmp_path / "ue_10m", "t10")
+    assert len(packed10["unpacked_masks"]) == 2
+    assert packed10["unpacked_masks"] == ["m08", "m09"]
+
+    # Non-contiguous square subset rejected in single mode
+    bdir3 = box / "builds" / "ue_3x3_v001"
+    (bdir3 / "Mountain").mkdir(parents=True, exist_ok=True)
+    (bdir3 / "report.txt").write_text(f"Result: Success\nProject: {t_path}\n", encoding="utf-8")
+    for ty in range(3):
+        for tx in range(3):
+            u16 = np.full((32, 32), int((0.2 + 0.1 * tx + 0.1 * ty) * 65535), dtype=np.uint16)
+            Image.fromarray(u16).save(bdir3 / "Mountain" / f"canyon_height_Out_y{ty}_x{tx}.png")
+    with pytest.raises(GaeaError) as nc_exc:
+        unreal.export_unreal(
+            bdir3, tmp_path / "ue_nc", "canyon", tiles_x=[0, 2], tiles_y=[0, 2], ue_tiled=False, cfg=cfg
+        )
+    assert nc_exc.value.code == "non_contiguous_tiles"
+
     # Single stitched mode (2x2 -> 127)
     res_single = unreal.export_unreal(
         bdir, tmp_path / "ue_single", "canyon", ue_size=127, ue_tiled=False, cfg=cfg
@@ -1054,3 +1074,54 @@ def test_horizon_skirt_auto_and_external_file_seam_under_5m(tmp_path: Path) -> N
     assert ext_info["raw_seam_median_m"] > 20.0
     assert ext_info["seam_under_5m"] is True
     assert ext_info["seam_median_m"] < 5.0
+
+
+def test_blender_strips_ocio_and_houdini_rejects_non_contiguous_horizon(
+    tmp_path: Path, cfg, g3_cfg, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    import numpy as np
+    from PIL import Image
+
+    from gaea_mcp.core import blender, houdini, scale
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.core.sandbox import today_dir
+    from gaea_mcp.core.serializer import write_terrain
+
+    seen_env: dict[str, str] = {}
+
+    def fake_run(_cmd, **kwargs):
+        seen_env.update(kwargs.get("env") or {})
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setenv("OCIO", r"C:\fake\aces_config.ocio")
+    monkeypatch.setattr(blender.subprocess, "run", fake_run)
+    blender._run(tmp_path / "blender.exe", [], tmp_path / "b.log")
+    assert all(k.upper() != "OCIO" for k in seen_env)
+
+    # Houdini rejects non-contiguous tiles when horizon_file is enabled
+    box = today_dir(cfg)
+    doc = new_terrain(g3_cfg)
+    doc["Assets"]["$values"][0]["Terrain"].update(scale.dimensions(9000.0, 500.0))
+    t_path = write_terrain(doc, box / "hnc_v001.terrain", cfg=cfg)
+    bdir = box / "builds" / "hnc_v001"
+    bdir.mkdir(parents=True, exist_ok=True)
+    (bdir / "report.txt").write_text(f"Result: Success\nProject: {t_path}\n", encoding="utf-8")
+    for ty in range(3):
+        for tx in range(3):
+            arr = np.full((32, 32), 20000, dtype=np.uint16)
+            Image.fromarray(arr).save(bdir / f"Height_Out_y{ty}_x{tx}.png")
+
+    monkeypatch.setattr(houdini, "find_hython", lambda *_a, **_kw: tmp_path / "hython.exe")
+    with pytest.raises(GaeaError) as exc_info:
+        houdini.make_scene(
+            bdir,
+            tmp_path / "hou_nc",
+            "hnc",
+            tiles_x=[0, 2],
+            tiles_y=[0, 2],
+            horizon_file="auto",
+            cfg=cfg,
+        )
+    assert exc_info.value.code == "non_contiguous_tiles"

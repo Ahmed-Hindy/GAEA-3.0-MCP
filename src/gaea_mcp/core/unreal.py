@@ -138,7 +138,7 @@ def _pack_masks(masks: dict[str, np.ndarray], folder: Path, prefix: str) -> dict
     """Write individual 8-bit weightmaps under ``weightmaps/`` and RGBA-packed ``MasksA``/``MasksB``."""
     names = sorted(masks.keys())
     if not names:
-        return {"weightmaps": {}, "packed": {}}
+        return {"weightmaps": {}, "packed": {}, "unpacked_masks": []}
     wm_dir = folder / "weightmaps"
     wm_dir.mkdir(parents=True, exist_ok=True)
     weightmaps: dict[str, str] = {}
@@ -166,7 +166,7 @@ def _pack_masks(masks: dict[str, np.ndarray], folder: Path, prefix: str) -> dict
         p = folder / f"{prefix}_{gname}.png"
         PILImage.fromarray(rgba, mode="RGBA").save(p, format="PNG", compress_level=1)
         packed[gname] = {"path": str(p.resolve()), "channels": channels}
-    return {"weightmaps": weightmaps, "packed": packed}
+    return {"weightmaps": weightmaps, "packed": packed, "unpacked_masks": names[8:]}
 
 
 def _load_gray01(path: str | Path) -> np.ndarray:
@@ -313,6 +313,14 @@ def export_unreal(
             "non_square_tiles",
             f"Selected tile subset is {len(kept_xs)}x{len(kept_ys)} (non-square)",
             "pass ue_tiled=True for World Partition export, or select a square tile subset",
+        )
+    contiguous_x = kept_xs == list(range(min(kept_xs), max(kept_xs) + 1))
+    contiguous_y = kept_ys == list(range(min(kept_ys), max(kept_ys) + 1))
+    if not (contiguous_x and contiguous_y):
+        raise GaeaError(
+            "non_contiguous_tiles",
+            f"Selected tiles x={kept_xs}, y={kept_ys} are not contiguous",
+            "pass ue_tiled=True for World Partition export, or select a contiguous square subset",
         )
     span_px = max(tw * len(kept_xs), th * len(kept_ys))
     size = pick_ue_size(span_px, ue_size)
