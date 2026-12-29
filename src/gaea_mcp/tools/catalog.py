@@ -134,6 +134,70 @@ def _node_json(node: Node) -> dict[str, Any]:
             "On Gaea 3.0.0.3000 Swarm, Mixer returns In unchanged (including Layer1, Layer15, "
             "and shipped examples). Use Combine (Mode=Blend, Mask=...) for headless RGB blending."
         )
+    if template.name == "Vector":
+        from ..core import splines
+
+        out["spline"] = {
+            "param": "Spline (alias: points)",
+            "interpolation": list(splines.SPLINE_INTERPOLATIONS),
+            "tangent_modes": list(splines.SPLINE_TANGENT_MODES),
+            "example": {
+                "points": [[0.15, 0.2], [0.5, 0.5], [0.85, 0.8]],
+                "closed": False,
+                "interpolation": "CatmullRom",
+            },
+        }
+    if template.name in ("SRivers", "Road"):
+        from ..core import splines
+
+        pkey = splines.PATH_PARAM_FOR_NODE[template.name]
+        out["path"] = {
+            "param": f"{pkey} (aliases: points, path)",
+            "example": [[0.2, 0.1], [0.5, 0.5], [0.8, 0.9]],
+        }
+    if template.name == "Construction":
+        from ..core import constructor
+
+        out["placements"] = {
+            "ports": f"Terrain1 .. Terrain{constructor.MAX_CONSTRUCTION_INPUTS}",
+            "license": (
+                "Tested on Gaea 3.0.0.3000 Swarm: works on Enterprise Floating, but returned an "
+                "all-zero map on Professional (despite Construction.md listing Professional and "
+                "Enterprise). Verify build output."
+            ),
+            "blend_modes": list(constructor.BLEND_MODES),
+            "masks": list(constructor.BLEND_MASKS),
+            "operations": list(constructor.OPERATIONS),
+            "pivots": list(constructor.PIVOTS),
+            "grounding": list(constructor.GROUNDING_MODES),
+            "flat_aliases": [
+                "source",
+                "x",
+                "y",
+                "scale",
+                "scale_x",
+                "scale_y",
+                "rotation",
+                "height",
+                "offset",
+                "shape",
+                "flip_x",
+                "flip_y",
+                "pivot",
+                "invert_height",
+                "grounding",
+                "strength",
+                "blend",
+                "mask",
+                "feather",
+                "opacity",
+                "smoothness",
+                "operation",
+                "transition",
+                "detail_preservation",
+                "integration",
+            ],
+        }
     extra = [k for k in template.param_keys if k not in gui_keys]
     if extra:
         out["keys_without_gui_name"] = extra
@@ -163,6 +227,11 @@ def _describe_node(node: Node) -> list[str]:
         ports = ", ".join(f"{name} ({kind})" for name, kind in template.ports)
         known = sum(1 for p in node.params if template.key(p.name))
         tail = f"Ports: {ports}. {known} of {len(node.params)} direct keys (detail=true for choices)."
+        if template.name == "Construction":
+            tail += (
+                " Gaea 3.0.0.3000 Swarm: worked on Enterprise Floating, "
+                "returned all-zero on Professional; verify output."
+            )
     return [head, *(lines or ["(no parameters)"]), _clip(tail, 400)]
 
 
