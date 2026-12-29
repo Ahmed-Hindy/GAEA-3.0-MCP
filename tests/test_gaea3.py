@@ -556,3 +556,79 @@ def test_catalog_verifiable_coverage_matrix_and_unmapped_qualification() -> None
     raw_json = _coverage(c, tpls, "Mixer", None, detail=True)
     parsed = json.loads(raw_json[0])
     assert "summary" in parsed and "nodes" in parsed
+
+
+def test_graph_combine_colors_action(cfg, g3_cfg) -> None:
+    from gaea_mcp.core import graph as g
+    from gaea_mcp.core import validator
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.core.sandbox import today_dir
+    from gaea_mcp.core.serializer import read_terrain, write_terrain
+    from gaea_mcp.core.templates import get_templates
+    from gaea_mcp.tools.graph import edit_graph
+
+    tpls = get_templates()
+    src_type = "Colorize" if "Colorize" in tpls.nodes else "SatMap"
+    doc = g.from_spec(
+        {
+            "name": "combine_tool_test",
+            "nodes": [
+                {"id": "m", "type": "Mountain", "params": {"Seed": 7}},
+                {"id": "c1", "type": src_type, "name": "BaseCol"},
+                {"id": "c2", "type": src_type, "name": "LayerCol"},
+                {"id": "c3", "type": src_type, "name": "TopCol"},
+                {"id": "mask", "type": "Slope", "name": "SlopeMask"},
+                {"id": "out", "type": "Adjust", "name": "FinalOut"},
+            ],
+            "edges": [
+                {"from": "m", "to": "c1"},
+                {"from": "m", "to": "c2"},
+                {"from": "m", "to": "c3"},
+                {"from": "m", "to": "mask"},
+            ],
+            "exports": [{"node": "out", "filename": "Final", "format": "PNG8"}],
+        },
+        tpls,
+        g3_cfg,
+    )
+    box = today_dir(cfg)
+    src = write_terrain(doc, box / "combine_tool_v001.terrain", cfg=cfg)
+
+    with pytest.raises(GaeaError) as exc_missing:
+        edit_graph("combine_colors", str(src), node="BaseCol", params={})
+    assert exc_missing.value.code == "bad_mixer_layers"
+
+    with pytest.raises(GaeaError) as exc_unknown:
+        edit_graph(
+            "combine_colors",
+            str(src),
+            node="BaseCol",
+            params={"layers": [{"layer_id": "NoSuchNode"}]},
+        )
+    assert exc_unknown.value.code == "unknown_node_ref"
+
+    # Original file remains untouched on error.
+    assert len(nodes(read_terrain(src))) == 6
+
+    out = edit_graph(
+        "combine_colors",
+        str(src),
+        node="BaseCol",
+        to="FinalOut",
+        name="RockBlend",
+        params={
+            "layers": [
+                {"layer_id": "LayerCol", "mask_id": "SlopeMask", "blending": 0.75},
+                {"layer_id": "TopCol", "blending": 0.4, "mode": "Multiply"},
+            ]
+        },
+    )
+    assert "chained 2 Combine node(s): " in out and "RockBlend_1" in out and "RockBlend_2" in out
+    assert "->" in out
+
+    v2_path = box / "combine_tool_v002.terrain"
+    v2 = read_terrain(v2_path)
+    issues = validator.validate(v2, g3_cfg, tpls, for_build=True)
+    assert not [i for i in issues if i.level == "error"], issues
+    combines = [n for n in nodes(v2).values() if n.get("Name", "").startswith("RockBlend_")]
+    assert len(combines) == 2
