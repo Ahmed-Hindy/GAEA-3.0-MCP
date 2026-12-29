@@ -13,7 +13,7 @@ La priorité est de pouvoir refaire un terrain à partir d’un relevé réel, p
 | 2.5 | Fidélité au relevé, rivière, passerelle Blender | ✅ Livrée |
 | 2.6 | Builds protégés de la veille, plantages de Gaea expliqués | ✅ Livrée |
 | 2.7 | Contrôle de Mixer, couverture vérifiable, Unreal, canopée, alentours | Planifié |
-| 2.8 | Ressemblance entre terrains, avec essai JEPA | 🧪 Expérimental, Go / No-Go |
+| 2.8 | Ressemblance entre terrains, avec essai JEPA | Descripteurs classiques planifiés ; JEPA : No-Go |
 | À fixer | Prises de vue, défauts du relevé, macros natives, nœuds restants | Selon le besoin |
 | 3.0 | Pilotage de Gaea ouvert | Faisabilité à vérifier |
 
@@ -142,6 +142,21 @@ Si le juge n’est pas d’accord avec lui-même (tau sous 0,6 sur les cinq plan
 **Si No-Go** : consigner les chiffres ici, supprimer le script et garder l’étape A.
 
 **Si Go** : processus séparé, lancé à la demande après les builds, jamais importé par le serveur. Installation et téléchargement des poids seulement sur demande. En son absence, `preview compare` utilise l’étape A et le dit. *Critère : démarrage du serveur et 13 outils inchangés, avec ou sans ce processus.*
+
+### Résultat du premier essai (29 décembre 2026) : No-Go
+
+100 terrains construits à 1 024 px : 80 candidats (10 préréglages × 8 valeurs d’un réglage) et 20 références, avec des graines différentes. Règles fixées avant le calcul des scores, modèles gelés.
+
+| Méthode | Bon préréglage en premier | Dans les 3 premiers | Tri d’un réglage (tau de Kendall moyen) |
+|---|---|---|---|
+| Descripteurs classiques | 19 / 20 | 20 / 20 | 0,314 |
+| V-JEPA 2 ViT-L | 19 / 20 | 20 / 20 | 0,307 |
+| DINOv2-small | 19 / 20 | 20 / 20 | 0,286 |
+| Corrélation de pixels (témoin) | 9 / 20 | 14 / 20 | 0,143 |
+
+- V-JEPA ne gagne rien : −0,007 de tau, intervalle à 95 % de −0,19 à +0,18, pour un seuil de +0,10. Son fichier pèse aussi 1,3 Go, au-dessus de la limite de 500 Mo.
+- L’étape A reste la bonne voie. Elle retrouve le préréglage sans nouvelle dépendance, mais trie encore mal les valeurs d’un réglage.
+- Non testés : relevés réels, classement humain et V-JEPA 2.1. Le tri est jugé ici sur la valeur du réglage, pas sur l’avis d’une personne. À ne rouvrir que si un de ces points devient un vrai besoin.
 
 ### Ce que dit la référence
 
