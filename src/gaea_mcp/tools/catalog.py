@@ -265,8 +265,8 @@ def _coverage(
     uc = s["unmapped_by_category"]
     lines = [
         f"coverage: {s['templated']}/{s['catalog_nodes']} templated, "
-        f"{s['build_verified']} build-verified, {s['known_swarm_noop']} swarm-noop, "
-        f"{s['unavailable']} unavailable",
+        f"{s['build_verified']} build-verified, {s['seen_in_example']} seen-in-example, "
+        f"{s['known_swarm_noop']} swarm-noop, {s['unavailable']} unavailable",
         f"params: {s['params_mapped']}/{s['params_total_templated']} mapped "
         f"(ui_readonly={uc.get('ui_readonly', 0)}, ui_command={uc.get('ui_command', 0)}, "
         f"legacy_doc_label={uc.get('legacy_doc_label', 0)}, unknown={uc.get('unknown', 0)})",
