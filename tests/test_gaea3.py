@@ -1125,3 +1125,47 @@ def test_blender_strips_ocio_and_houdini_rejects_non_contiguous_horizon(
             cfg=cfg,
         )
     assert exc_info.value.code == "non_contiguous_tiles"
+
+
+def test_horizon_diffuses_border_ridge_and_houdini_prefers_final_color(
+    tmp_path: Path, cfg, g3_cfg
+) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from gaea_mcp.core import horizon, houdini, imaging, scale
+    from gaea_mcp.core.sandbox import today_dir
+    from gaea_mcp.core.serializer import write_terrain
+
+    # Sharp ridge touching the hero border should diffuse smoothly across the auto skirt
+    hero = np.full((128, 128), 0.1, dtype=np.float32)
+    hero[56:72, :] = 0.9
+    info = horizon.prepare_horizon(
+        hero,
+        (-1000.0, 1000.0, -1000.0, 1000.0),
+        400.0,
+        0.0,
+        tmp_path / "hor_ridge",
+        "ridge",
+        horizon_source="auto",
+        horizon_res=192,
+    )
+    assert info["seam_under_5m"] is True and info["seam_median_m"] == 0.0
+    out_arr = imaging.load_image(info["height_file"]).data
+    border_ptp = float(np.ptp(out_arr[:, 64]))  # along hero west edge column
+    far_ptp = float(np.ptp(out_arr[:, 4]))  # far west skirt column
+    assert far_ptp < border_ptp * 0.75, f"expected diffused skirt ({far_ptp}) < border ({border_ptp})"
+
+    # _classify_build_outputs prefers mesa_color_Out over mesa_basecolor_Out
+    box = today_dir(cfg)
+    doc = new_terrain(g3_cfg)
+    doc["Assets"]["$values"][0]["Terrain"].update(scale.dimensions(4000.0, 500.0))
+    t_path = write_terrain(doc, box / "col_pick_v001.terrain", cfg=cfg)
+    bdir = box / "builds" / "col_pick_v001"
+    bdir.mkdir(parents=True, exist_ok=True)
+    (bdir / "report.txt").write_text(f"Result: Success\nProject: {t_path}\n", encoding="utf-8")
+    Image.fromarray(np.full((32, 32), 20000, dtype=np.uint16)).save(bdir / "mesa_height_Out.png")
+    Image.fromarray(np.full((32, 32, 3), [180, 90, 50], dtype=np.uint8)).save(bdir / "mesa_basecolor_Out.png")
+    Image.fromarray(np.full((32, 32, 3), [50, 120, 180], dtype=np.uint8)).save(bdir / "mesa_color_Out.png")
+    entries, _, _, _ = houdini._classify_build_outputs(bdir)
+    assert Path(entries[0]["color"]).name == "mesa_color_Out.png"

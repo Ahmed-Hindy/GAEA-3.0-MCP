@@ -106,12 +106,14 @@ def _classify_build_outputs(
     def role_of(vpath: Path) -> str:
         probe = tile_sets[vpath].first_tile if vpath in tile_sets else vpath
         known = kinds.get(vpath.stem.lower())
-        if known in ("height", "mask", "color"):
+        if known == "color" or imaging.is_color_file(probe):
+            return "color"
+        if known in ("height", "mask"):
             return known
         low = vpath.stem.lower()
         if any(w in low for w in ("mask", "flow", "strata", "talus", "deposit", "wear", "layer")):
             return "mask"
-        if imaging.is_color_file(probe) or "color" in low or "colour" in low:
+        if "color" in low or "colour" in low:
             return "color"
         return "height"
 
@@ -124,7 +126,14 @@ def _classify_build_outputs(
         )
     primary_h = next((p for p in heights if "height" in p.stem.lower()), heights[0])
     colors = [p for p in logical if role_of(p) == "color"]
-    primary_c = colors[0] if colors else None
+
+    def _color_rank(path: Path) -> tuple[int, int, str]:
+        low = path.stem.lower()
+        is_base = int("basecolor" in low or "base_color" in low)
+        has_color = int(not any(tok in low for tok in ("color", "colour", "albedo")))
+        return (is_base, has_color, low)
+
+    primary_c = min(colors, key=_color_rank) if colors else None
     mask_paths = [p for p in logical if role_of(p) == "mask"]
 
     probe_file = tile_sets[primary_h].first_tile if primary_h in tile_sets else primary_h

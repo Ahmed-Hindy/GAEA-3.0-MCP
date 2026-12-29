@@ -291,16 +291,24 @@ def build_scene(spec: dict[str, Any]) -> dict[str, Any]:
         xf_hor.parm("tz").set(float(horizon_spec["center_z_m"]))
         xf_hor.parm("ty").set(float(horizon_spec["base_altitude_m"]) - base_m)
 
+        hor_res = float(horizon_spec["resolution"])
+        hor_lod = min(1.0, max(0.25, 256.0 / max(1.0, hor_res)))
         conv_hor = geo.createNode("convertheightfield", "mesh_horizon")
         conv_hor.setInput(0, xf_hor)
-        conv_hor.parm("lod").set(min(1.0, max(0.25, 256.0 / max(1.0, float(horizon_spec["resolution"])))))
+        conv_hor.parm("lod").set(hor_lod)
 
         bx0, bx1, bz0, bz1 = (float(v) for v in horizon_spec["hero_bounds_m"])
+        hor_verts = max(16.0, hor_res * hor_lod)
+        hor_cell_m = float(horizon_spec["size_m"]) / max(1.0, hor_verts - 1.0)
+        # Inset cut box inward by ~1.5 horizon cells so depressed skirt quads tuck under the hero border.
+        inset_m = min(hor_cell_m * 1.5, min(bx1 - bx0, bz1 - bz0) * 0.25)
+        cx0, cx1 = bx0 + inset_m, bx1 - inset_m
+        cz0, cz1 = bz0 + inset_m, bz1 - inset_m
         cut_hor = geo.createNode("attribwrangle", "cut_horizon_interior")
         cut_hor.setInput(0, conv_hor)
         cut_hor.parm("class").set("primitive")
         cut_hor.parm("snippet").set(
-            f"if (@P.x > ({bx0!r}) && @P.x < ({bx1!r}) && @P.z > ({bz0!r}) && @P.z < ({bz1!r})) "
+            f"if (@P.x > ({cx0!r}) && @P.x < ({cx1!r}) && @P.z > ({cz0!r}) && @P.z < ({cz1!r})) "
             "{ removeprim(0, @primnum, 1); }"
         )
 

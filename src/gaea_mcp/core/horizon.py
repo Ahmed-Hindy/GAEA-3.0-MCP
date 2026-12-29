@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 from PIL import Image as PILImage
 
-from . import imaging
+from . import images, imaging
 from .errors import GaeaError
 
 
@@ -118,6 +118,16 @@ def prepare_horizon(
 
     mode = "auto" if str(horizon_source).strip().lower() == "auto" else "external"
     if mode == "auto":
+        # Progressively diffuse the clamped edge heights so border ridges soften into foothills
+        # instead of extruding outward as straight cross-shaped bars.
+        base_outer_m = images.box_blur(hero_m, max(6.0, res / 24.0))
+        far_outer_m = images.box_blur(hero_m, max(18.0, res / 8.0))
+        t_mid = np.clip((dist_m - cell_m) / max(collar_m * 1.5, cell_m * 4.0), 0.0, 1.0)
+        t_far = np.clip((dist_m - cell_m) / max(half_outer * 0.75, collar_m * 2.0), 0.0, 1.0)
+        w_mid = 0.5 - 0.5 * np.cos(np.pi * t_mid)
+        w_far = 0.5 - 0.5 * np.cos(np.pi * t_far)
+        cont_m = hero_m * (1.0 - w_mid) + base_outer_m * w_mid
+        cont_m = cont_m * (1.0 - w_far) + far_outer_m * w_far
         # Low-frequency undulations that vanish identically at dist == 0
         freq = (2.0 * np.pi) / max(1.0, outer_size_m * 0.35)
         undul = (
@@ -127,7 +137,7 @@ def prepare_horizon(
         )
         undul_amp_m = relief * 0.08
         fade_out = np.clip(dist_m / max(1.0, half_outer), 0.0, 1.0)
-        raw_outer_m = hero_m + undul * undul_amp_m * blend * (0.4 + 0.6 * fade_out)
+        raw_outer_m = cont_m + undul * undul_amp_m * blend * (0.4 + 0.6 * fade_out)
         raw_seam_median_m = 0.0
     else:
         ext_01 = _load_external_horizon_01(horizon_source)
