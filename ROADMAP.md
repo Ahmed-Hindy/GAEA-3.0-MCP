@@ -1,6 +1,6 @@
 # Feuille de route — GAEA 3.0 - MCP
 
-Mise à jour du 23 décembre 2026 · Référence locale Gaea 3.0.0.3000 Pro sous Windows
+Mise à jour du 29 décembre 2026 · Référence locale Gaea 3.0.0.3000 Pro sous Windows
 Portage Gaea 3.0 & évolutions v2.x : **Jérôme Le Gousse** ([JLG-WOCFR-DEV/GAEA-3.0-MCP](https://github.com/JLG-WOCFR-DEV/GAEA-3.0-MCP)) · Créateur original Gaea 2 : Thilothaman Viswesvaran
 
 La priorité est de pouvoir refaire un terrain à partir d’un relevé réel, puis de retrouver la même échelle, les mêmes masques et les bons fichiers dans Blender ou Unreal. L’ordre des versions à venir est une proposition.
@@ -12,7 +12,9 @@ La priorité est de pouvoir refaire un terrain à partir d’un relevé réel, p
 | **2.4** | **Retour visuel et mesures** | ✅ **Livré** |
 | 2.5 | Fidélité au relevé, rivière, passerelle Blender | ✅ Livrée |
 | 2.6 | Builds protégés de la veille, plantages de Gaea expliqués | ✅ Livrée |
-| 2.7 | Canopée, alentours, Unreal, Mixer, macros natives | Planifié |
+| 2.7 | Contrôle de Mixer, couverture vérifiable, Unreal, canopée, alentours | Planifié |
+| 2.8 | Ressemblance entre terrains, avec essai JEPA | 🧪 Expérimental, Go / No-Go |
+| À fixer | Prises de vue, défauts du relevé, macros natives, nœuds restants | Selon le besoin |
 | 3.0 | Pilotage de Gaea ouvert | Faisabilité à vérifier |
 
 ## 2.4.0 · Retour visuel et mesures ✅ Livré
@@ -67,17 +69,92 @@ Comparaison avec des photos géolocalisées de Wikimedia Commons, depuis le mêm
 - **PC éveillé pendant un build**, et veille retirée du temps limite.
 - **`gaea doctor`** signale le dernier plantage de la fenêtre de Gaea, sa cause connue et les fenêtres restées ouvertes.
 
-## 2.7 · Données autour du relevé et autres moteurs
+## 2.7 · Contrôles, moteurs et données autour du relevé
 
-1. **Canopée.** Lire un modèle de hauteur de végétation, en tirer un masque de forêt et un fichier de points (position, hauteur). *Critère : couverture au-dessus de 2 m égale à celle du modèle à 2 points près.*
-2. **Alentours.** Accepter une seconde grille plus grande et plus grossière dans `to_blender`, raccordée à la tuile. *Critère : écart médian au raccord sous 5 m.*
-3. **Prises de vue.** Placer une caméra à partir de coordonnées GPS et d’un azimut, pour comparer un rendu à une photo.
-4. **Unreal.** Tester les tailles compatibles avec Landscape, le facteur vertical et la correspondance des couches. Vérifier l’import d’une tuile puis les raccords de deux tuiles dans un projet de test.
-5. **Contrôler Mixer.** Comparer la base et la sortie avec une couche très contrastée, puis avec la couche 15 (`preview compare` donne l’écart de couleur). Sur Swarm 3.0.0.3000 la couleur peut rester identique, y compris sur un exemple livré avec Gaea. Conserver l’avertissement tant que ce test échoue ; évaluer une variante avec `Combine`, sans remplacer le graphe d’origine.
-6. **Rendre la couverture vérifiable.** Pour chaque entrée du catalogue, distinguer modèle disponible, écriture, relecture, build et effet mesuré. Point de départ : 170 modèles pour 176 entrées, 1 369 libellés reliés sur 1 389, 917 plages numériques. Qualifier les 20 libellés restants, y compris les commandes d’interface.
-7. **Défauts du relevé.** Repérer les facettes de triangulation de l’IGN et proposer un lissage limité à ces zones par un masque.
-8. **Macros.** Partir d’une archive native et d’un terrain de référence créés dans Gaea. Vérifier identifiant, version, dépendances et ports avant toute instanciation. D’ici là, conserver les fragments portables `.graph.json` et l’inspection des archives `.macro`.
-9. **Nœuds restants.** Refaire les essais de `CutNoise`, `FileSequence`, `Pond` et `SpectralEmbedder` à chaque évolution du moteur. Traiter `Macro` et le marqueur `MacroName` séparément.
+Les points sont dans l’ordre de priorité. Les contrôles passent d’abord : une couleur peut être fausse sans erreur visible.
+
+1. **Contrôler Mixer.** Comparer la base et la sortie avec une couche très contrastée, puis avec la couche 15 (`preview compare` donne l’écart de couleur). Sur Swarm 3.0.0.3000 la couleur peut rester identique, y compris sur un exemple livré avec Gaea. Conserver l’avertissement tant que ce test échoue ; évaluer une variante avec `Combine`, sans remplacer le graphe d’origine.
+2. **Rendre la couverture vérifiable.** Pour chaque entrée du catalogue, distinguer modèle disponible, écriture, relecture, build et effet mesuré. Point de départ : 170 modèles pour 176 entrées, 1 369 libellés reliés sur 1 389, 917 plages numériques. Qualifier les 20 libellés restants, y compris les commandes d’interface.
+3. **Unreal.** Tester les tailles compatibles avec Landscape, le facteur vertical et la correspondance des couches. Vérifier l’import d’une tuile puis les raccords de deux tuiles dans un projet de test.
+4. **Canopée.** Lire un modèle de hauteur de végétation, en tirer un masque de forêt et un fichier de points (position, hauteur). *Critère : couverture au-dessus de 2 m égale à celle du modèle à 2 points près.*
+5. **Alentours.** Accepter une seconde grille plus grande et plus grossière dans `to_blender`, raccordée à la tuile. *Critère : écart médian au raccord sous 5 m.*
+
+## 2.8 · Ressemblance entre terrains, avec essai JEPA 🧪 Expérimental
+
+Le besoin : dire à quel point deux terrains se ressemblent quand leurs formes ne sont pas au même endroit. `preview compare` mesure un écart pixel à pixel. Il convient à un relevé et à sa reconstruction, pas à deux graines différentes.
+
+JEPA est une piste pour y répondre, pas un objectif. L’étape A est utile sans lui. L’étape B ne démarre qu’après l’étape A et peut finir par un abandon.
+
+### Cas d’usage
+
+1. **Trier des variations.** Classer les 2 à 8 sorties de `build variations` ou `build sweep` selon leur ressemblance avec un terrain de référence. C’est le cas principal.
+2. **Choisir un point de départ.** À partir d’un relevé, proposer 3 préréglages parmi les 10 livrés et ceux de l’utilisateur.
+
+Hors périmètre du premier essai : croquis, photo aérienne et photo au sol. Ces images ne ressemblent pas à un ombrage de relief, et l’assistant sait déjà les regarder (`photo_checklist`). Les ajouter demande un jeu de test à part.
+
+Le score trie, il ne valide pas. Il ne remplace ni les écarts en mètres, ni `preview sheet`, et ne lance aucun build seul.
+
+### Étape A · Descripteurs classiques, sans nouvelle dépendance
+
+- Calculer avec NumPy une empreinte par carte de hauteur : distribution des altitudes et des pentes, rugosité à plusieurs échelles, spectre de puissance, orientation des crêtes.
+- Comparer à la même échelle physique et à la même résolution. Le résultat de l’érosion change avec la résolution.
+- Garder SSIM et corrélation de gradient comme témoins seulement. Elles supposent des terrains superposés et seraient un adversaire trop faible pour des graines différentes.
+- *Critère de livraison : sur le jeu de test, le bon préréglage est dans les 3 premiers pour au moins 8 références synthétiques sur 10.* Si le critère est atteint, le classement s’ajoute à `preview compare`, sans quatorzième outil.
+
+### Étape B · Essai JEPA, hors du serveur
+
+- Script isolé avec ses propres dépendances. `pyproject.toml`, `uv.lock` et `src/` ne changent pas.
+- Modèles gelés, sans entraînement. Entrée : ombrages sous plusieurs azimuts, à la même échelle, pour que le soleil ne décide pas du score.
+
+| Modèle | Rôle | Paramètres | Licence des poids |
+|---|---|---|---|
+| V-JEPA 2.1 ViT-B/16 | Candidat JEPA, prévu pour la vidéo | 80 M | À vérifier avant téléchargement |
+| V-JEPA 2 ViT-L | Candidat de repli | 326 M | MIT |
+| DINOv2 ViT-S/14 | Témoin neuronal qui n’est pas un JEPA | 22 M | Apache 2.0 |
+| I-JEPA ViT-H/14 | Écarté | 631 M | CC BY-NC 4.0, usage commercial interdit |
+
+Le témoin DINOv2 sépare deux questions : un réseau aide-t-il, et faut-il que ce soit un JEPA ?
+
+### Jeu de test
+
+- **20 références** : 10 rendus de préréglages, un par préréglage, avec des graines réservées, et 10 relevés réels variés.
+- **60 candidats** : 10 préréglages × 6 builds, graines et réglages variés, tous à 1 024 px.
+- **Vérité automatique** pour les 10 références synthétiques : le préréglage d’origine est connu.
+- **Vérité humaine** pour les 20 références : classement à l’aveugle de 8 candidats, sans voir les scores. Cinq planches repassent une seconde fois pour mesurer la constance du juge.
+- Les réglages des descripteurs se font sur d’autres terrains. Le jeu de test ne sert qu’une fois, avec des seuils fixés avant.
+
+### Critères Go / No-Go
+
+Go seulement si **toutes** les lignes sont vraies. Un résultat incertain vaut No-Go. Les seuils sont des propositions à figer avant l’essai.
+
+| Mesure | Go |
+|---|---|
+| Accord avec le classement humain (tau de Kendall moyen) | Au moins 0,10 de plus que l’étape A |
+| Solidité du gain (bootstrap apparié sur les 20 références) | Borne basse de l’intervalle à 95 % au-dessus de 0 |
+| Bon préréglage dans les 3 premiers | Pas moins bon que l’étape A |
+| JEPA face à DINOv2 | JEPA au moins aussi bon ; sinon, retenir DINOv2 ou rien |
+| Coût sur la RTX 4080 | Moins de 2 s par terrain, modèle chargé ; moins de 4 Go de mémoire graphique |
+| Poids à télécharger, version livrée (modèle et moteur d’exécution) | 500 Mo au maximum, et 0 Mo pour qui n’active pas l’option. L’essai lui-même peut dépasser cette limite |
+| Licence | Code et poids utilisables dans un projet MIT, usage commercial compris |
+
+Si le juge n’est pas d’accord avec lui-même (tau sous 0,6 sur les cinq planches répétées), le jeu ne permet pas de conclure : No-Go.
+
+**Si No-Go** : consigner les chiffres ici, supprimer le script et garder l’étape A.
+
+**Si Go** : processus séparé, lancé à la demande après les builds, jamais importé par le serveur. Installation et téléchargement des poids seulement sur demande. En son absence, `preview compare` utilise l’étape A et le dit. *Critère : démarrage du serveur et 13 outils inchangés, avec ou sans ce processus.*
+
+### Ce que dit la référence
+
+[keepsakes](https://github.com/gokayfem/keepsakes) reconstruit des objets à partir d’enregistrements acoustiques simulés. Son mini-JEPA complète des signaux manquants ; il ne compare pas des images. **La méthode classique y gagne** : erreur d’image moyenne de 0,364 % contre 0,388 % avec JEPA, et meilleure dans les six cas. On reprend sa façon de comparer, pas son modèle.
+
+## Ensuite, selon le besoin
+
+Ces points n’ont pas de version fixée et ne bloquent ni la 2.7 ni la 2.8.
+
+1. **Prises de vue.** Placer une caméra à partir de coordonnées GPS et d’un azimut, pour comparer un rendu à une photo.
+2. **Défauts du relevé.** Repérer les facettes de triangulation de l’IGN et proposer un lissage limité à ces zones par un masque.
+3. **Macros.** Partir d’une archive native et d’un terrain de référence créés dans Gaea. Vérifier identifiant, version, dépendances et ports avant toute instanciation. D’ici là, conserver les fragments portables `.graph.json` et l’inspection des archives `.macro`.
+4. **Nœuds restants.** Refaire les essais de `CutNoise`, `FileSequence`, `Pond` et `SpectralEmbedder` à chaque évolution du moteur. Traiter `Macro` et le marqueur `MacroName` séparément.
 
 ## 3.0 · Pilotage de Gaea ouvert, sous réserve de faisabilité
 
