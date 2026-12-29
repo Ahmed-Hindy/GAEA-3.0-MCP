@@ -164,7 +164,9 @@ def start_builds(
     cfg = get_config()
     path, doc = open_terrain(file, cfg)
     notes = [
-        i.message for i in check(doc, cfg, for_build=True) if i.code in ("unverified_param", "slider_range")
+        i.message
+        for i in check(doc, cfg, for_build=True)
+        if i.code in ("unverified_param", "slider_range", "mixer_swarm")
     ]
     own = bd.resolution(doc)
     swarm_resolution: int | None  # what goes to --resolution; None = Swarm takes it from the file
