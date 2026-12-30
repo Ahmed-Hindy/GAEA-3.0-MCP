@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..config import Config, get_config
-from . import scale
+from . import constructor, scale, splines
 from .errors import GaeaError
 from .features import EXPORT_FORMATS, NODE_SIZES, RENDER_INTENTS
 from .graph import LOOP_NODES, MIXER_LAYERS, MIXER_PORT, edges, exports, node_kind, reach
@@ -115,6 +115,33 @@ def validate(
         if template is not None:
             _check_params(node, template, label, error, warn)
         names: set[str] = set()
+        if kind == "Construction":
+            ports_by_name = {p.get("Name"): p for p in node.get("Ports", {}).get("$values", [])}
+            raw_pl = (node.get("Placements") or {}).get("$values", [])
+            for idx, placement in enumerate(raw_pl if isinstance(raw_pl, list) else ()):
+                if not isinstance(placement, dict):
+                    error("bad_value", f"{label}.Placements[{idx}]: placement is not an object")
+                    continue
+                src_idx = placement.get("SourceIndex")
+                if isinstance(src_idx, int) and not isinstance(src_idx, bool):
+                    pname = f"Terrain{src_idx + 1}"
+                    tport = ports_by_name.get(pname)
+                    if tport is None or "Record" not in tport:
+                        warn(
+                            "unconnected_placement",
+                            f"{label}.Placements[{idx}]: SourceIndex {src_idx} expects connected {pname}",
+                        )
+        elif kind == "Vector" and "Spline" in node:
+            pts = (node.get("Spline") or {}).get("Points", {})
+            vals = pts.get("$values", []) if isinstance(pts, dict) else []
+            if len(vals) < 2:
+                warn("short_spline", f"{label}.Spline has fewer than 2 control points")
+        elif kind in splines.PATH_PARAM_FOR_NODE:
+            pkey = splines.PATH_PARAM_FOR_NODE[kind]
+            if pkey in node:
+                vals = (node.get(pkey) or {}).get("$values", [])
+                if len(vals) < 2:
+                    warn("short_path", f"{label}.{pkey} has fewer than 2 points")
         if kind == "Mixer" and cfg.major >= 3:
             warn(
                 "mixer_swarm",
@@ -127,6 +154,13 @@ def validate(
                     f"{label}: a layer's Mask key belongs to Gaea 2; Gaea 3 has no such setting",
                     "wire a mask to the layer's MaskN port",
                 )
+        if kind == "Construction" and cfg.major >= 3:
+            warn(
+                "construction_swarm",
+                f"{label}: on Gaea 3.0.0.3000 Swarm, Construction worked on Enterprise Floating "
+                "but returned an all-zero height map on Professional",
+                "check the built output with preview stats or preview sheet",
+            )
         if node.get("StateOverride") == "Baked" and cfg.major >= 3:
             warn(
                 "baked_node_swarm",
@@ -151,9 +185,12 @@ def validate(
                 )
             names.add(name)
             layer = MIXER_PORT.fullmatch(str(name)) if kind == "Mixer" else None
+            c_port = constructor.CONSTRUCTION_PORT.fullmatch(str(name)) if kind == "Construction" else None
             if layer and not 1 <= int(layer[2]) <= count // 2:
                 error("bad_port", f"{label}.{name} exceeds the active Mixer layers")
-            elif not layer and template is not None and name not in template.port_names:
+            elif c_port and not 1 <= int(c_port[1]) <= max(1, int(node.get("PortCount", 1))):
+                error("bad_port", f"{label}.{name} exceeds Construction PortCount")
+            elif not layer and not c_port and template is not None and name not in template.port_names:
                 warn("unknown_port", f"{label}.{name}: no saved {kind} has this port")
         for modifier in node.get("Modifiers", {}).get("$values", []):
             if modifier.get("Parent") is not node:

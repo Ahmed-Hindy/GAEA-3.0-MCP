@@ -27,7 +27,7 @@ from collections.abc import Iterator, Mapping
 from typing import Any
 
 from ..config import Config
-from . import formats, scale
+from . import constructor, formats, scale, splines
 from .catalog import build_resolution, norm
 from .errors import GaeaError
 from .params import ParamInfo, coerce, node_rank, param_info
@@ -395,11 +395,14 @@ def set_mixer_layer(node: dict[str, Any], index: int, values: Mapping[str, Any])
 def grow_port(node: dict[str, Any], port: str, mask: bool = False) -> None:
     """Add the port a wire needs when it is one that Gaea adds on demand.
 
-    Combine ``Input3``/``Input4``, the ports of a further Mixer layer, and (``mask``) the extra ``Mask``
-    input that Gaea-saved nodes carry as their last port.
+    Combine ``Input3``/``Input4``, Construction ``Terrain2..Terrain16``, the ports of a further
+    Mixer layer, and (``mask``) the extra ``Mask`` input that Gaea-saved nodes carry as their last port.
     """
     kind = node_kind(node)
     _grow_combine(node, port)
+    c_match = constructor.CONSTRUCTION_PORT.match(port) if kind == "Construction" else None
+    if c_match:
+        constructor.grow_construction_ports(node, int(c_match.group(1)), new_port)
     found = MIXER_PORT.match(port) if kind == "Mixer" else None
     if found and not 1 <= int(found[2]) <= MIXER_LAYERS:
         raise GaeaError("too_many_layers", "Mixer ports use layers 1..15")
@@ -520,6 +523,30 @@ def set_params(node: dict[str, Any], template: NodeTemplate, params: Mapping[str
             continue
         if template.name == "Mixer" and norm(name) == "portcount":
             raise GaeaError("bad_value", "PortCount is derived from Layer1..Layer15")
+        if template.name == "Vector" and norm(name) in ("spline", "points"):
+            stored, note_list = splines.coerce_spline2d(value)
+            node["Spline"] = stored
+            warnings.extend(note_list)
+            continue
+        if template.name in splines.PATH_PARAM_FOR_NODE:
+            path_key = splines.PATH_PARAM_FOR_NODE[template.name]
+            if norm(name) in (norm(path_key), "points", "path"):
+                stored, note_list = splines.coerce_vector2_list(value, f"{template.name}.{path_key}")
+                node[path_key] = stored
+                warnings.extend(note_list)
+                continue
+        if template.name == "Construction":
+            if norm(name) == "placements":
+                stored, req_inputs, note_list = constructor.coerce_placements(value)
+                node["Placements"] = stored
+                if node.get("Ports", {}).get("$values"):
+                    constructor.grow_construction_ports(node, req_inputs, new_port)
+                warnings.extend(note_list)
+                continue
+            if norm(name) in ("portcount", "constructionlayers"):
+                raise GaeaError(
+                    "bad_value", f"{name} is derived from Terrain1..TerrainN wires and Placements"
+                )
         info = param_info(template, name)
         node[info.key] = coerce(info, value, template.name)
         note = info.warning(template.name)
@@ -553,6 +580,10 @@ def create_node(
             "node_unsupported", f"A new {template.name} cannot be built yet", UNSUPPORTED_NEW[template.name]
         )
     node = add_node(doc, template, name=name)
+    if template.name == "Construction":
+        node.setdefault("PortCount", 1)
+        node.setdefault("ConstructionLayers", 0)
+        node.setdefault("Placements", {"$values": []})
     if template.name == "Mixer":
         # Captures may already include extra layers. Always start with exactly one.
         ports = node["Ports"]["$values"]
@@ -965,8 +996,8 @@ def to_spec(
         template = lookup_template(templates, kind)
         params: dict[str, Any] = {}
         for param, value in node_params(node).items():
-            if param == "PortCount":
-                continue  # grows with the wires (Combine) and the layers (Mixer)
+            if param in ("PortCount", "ConstructionLayers"):
+                continue  # grows with the wires (Combine, Construction) and the layers (Mixer)
             plain = _plain(value)
             try:
                 coerce(param_info(template, param), plain, kind)
@@ -974,6 +1005,17 @@ def to_spec(
                 skipped.append(f"{kind}.{param}")
                 continue
             params[param] = plain
+        if kind == "Vector" and "Spline" in node:
+            skipped = [n for n in skipped if n != "Vector.Spline"]
+            params["Spline"] = splines.plain_spline2d(node["Spline"])
+        if kind in splines.PATH_PARAM_FOR_NODE:
+            pkey = splines.PATH_PARAM_FOR_NODE[kind]
+            if pkey in node:
+                skipped = [n for n in skipped if n != f"{kind}.{pkey}"]
+                params[pkey] = splines.plain_vector2_list(node[pkey])
+        if kind == "Construction" and "Placements" in node:
+            skipped = [n for n in skipped if n != "Construction.Placements"]
+            params["Placements"] = constructor.plain_placements(node["Placements"])
         if kind == "Mixer":
             skipped = [name for name in skipped if not name.startswith("Mixer.Layer")]
             if mixer_layers(node) > MAX_MIXER_LAYERS:

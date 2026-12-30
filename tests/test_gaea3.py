@@ -1072,3 +1072,275 @@ def test_native_macro_archive_validation_and_inspection(tmp_path: Path, g3_cfg) 
     inspected = json.loads(inspect_macro(str(valid_path)))
     assert inspected["kind"] == "native" and inspected["valid"] is True
     assert inspected["id"] == "macro-canyon-001"
+def _g3_phase3_templates():
+    from gaea_mcp.core.catalog import norm
+    from gaea_mcp.core.templates import NodeTemplate, Templates, get_templates
+
+    orig = get_templates()
+    base = dict(orig.nodes)
+
+    def _mk(
+        name: str,
+        jtype: str,
+        ports: tuple[tuple[str, str], ...],
+        params: dict[str, dict[str, object]],
+    ) -> NodeTemplate:
+        pkeys = tuple(params)
+        lookup: dict[str, str] = {}
+        for k, facts in params.items():
+            lookup[norm(k)] = k
+            gui = facts.get("gui")
+            if isinstance(gui, str):
+                lookup[norm(gui)] = k
+        return NodeTemplate(
+            name=name,
+            json_type=jtype,
+            version=None,
+            key_order=(*pkeys, *orig.node_tail),
+            param_keys=pkeys,
+            ports=ports,
+            instances=0,
+            params=params,
+            lookup=lookup,
+            port_names=frozenset(p[0] for p in ports),
+        )
+
+    base["Vector"] = _mk(
+        "Vector",
+        "QuadSpinner.Gaea.Nodes.VX.Vector, Gaea.Nodes",
+        (("In", "PrimaryIn"), ("Out", "PrimaryOut")),
+        {
+            "Spline": {"json": "object", "type": "object", "gui": "Spline", "n": 0, "proof": "schema"},
+            "Mode": {"json": "str", "type": "enum", "gui": "Mode", "enum": ["Filled", "Outline"], "n": 0},
+            "OutlineThickness": {
+                "json": "float",
+                "type": "float",
+                "gui": "Outline Thickness",
+                "range": [0.0, 1.0],
+                "n": 0,
+            },
+            "Height": {"json": "float", "type": "float", "gui": "Height", "range": [0.0, 1.0], "n": 0},
+        },
+    )
+    base["SRivers"] = _mk(
+        "SRivers",
+        "QuadSpinner.Gaea.Nodes.SRivers, Gaea.Nodes",
+        (("In", "PrimaryIn, Required"), ("Out", "PrimaryOut"), ("Channels", "Out")),
+        {
+            "RiverNodes": {"json": "list", "type": "list", "gui": "River Nodes", "n": 0, "proof": "schema"},
+        },
+    )
+    base["Road"] = _mk(
+        "Road",
+        "QuadSpinner.Gaea.Nodes.Road, Gaea.Nodes",
+        (("In", "PrimaryIn, Required"), ("Out", "PrimaryOut")),
+        {
+            "RoadWidth": {
+                "json": "float",
+                "type": "float",
+                "gui": "Road Width",
+                "range": [1.0, 1000.0],
+                "n": 0,
+            },
+            "RoadNodes": {"json": "list", "type": "list", "gui": "Road Nodes", "n": 0, "proof": "schema"},
+        },
+    )
+    base["Construction"] = _mk(
+        "Construction",
+        "QuadSpinner.Gaea.Nodes.Construction, Gaea.Nodes",
+        (("In", "PrimaryIn, Required"), ("Out", "PrimaryOut"), ("Terrain1", "In")),
+        {
+            "PortCount": {"json": "int", "type": "int", "gui": "PortCount", "n": 0, "proof": "schema"},
+            "ConstructionLayers": {
+                "json": "int",
+                "type": "byte",
+                "gui": "Construction Layers",
+                "n": 0,
+                "proof": "schema",
+            },
+            "Placements": {"json": "list", "type": "list", "gui": "Placements", "n": 0, "proof": "schema"},
+        },
+    )
+    return Templates(
+        nodes=base,
+        modifiers=orig.modifiers,
+        node_tail=orig.node_tail,
+        port_keys=orig.port_keys,
+        meta={**orig.meta, "gaea_version": "3.0.0.3000"},
+    )
+
+
+def test_vector_srivers_road_spline_authoring_and_spec_roundtrip(tmp_path: Path, g3_cfg) -> None:
+    from gaea_mcp.core import catalog as cat
+    from gaea_mcp.core import graph as g
+    from gaea_mcp.core import splines, validator
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.core.serializer import dumps, loads_raw, resolve
+    from gaea_mcp.tools.catalog import _node_json
+
+    doc = new_terrain(g3_cfg)
+    tpls = _g3_phase3_templates()
+    vtpl = g.lookup_template(tpls, "Vector")
+    stpl = g.lookup_template(tpls, "SRivers")
+    rtpl = g.lookup_template(tpls, "Road")
+
+    # Vector with Bezier auto-handles
+    vec, w_vec = g.create_node(
+        doc,
+        vtpl,
+        {
+            "Mode": "Outline",
+            "OutlineThickness": 0.06,
+            "Spline": {
+                "points": [[0.15, 0.2], [0.5, 0.5], [0.85, 0.8]],
+                "closed": False,
+                "interpolation": "Bezier",
+            },
+        },
+        name="HeroPath",
+    )
+    assert not w_vec
+    sp_pts = vec["Spline"]["Points"]["$values"]
+    assert len(sp_pts) == 3 and vec["Spline"]["Interpolation"] == "Bezier"
+    assert sp_pts[1]["OutHandle"]["X"] > 0.0 and sp_pts[1]["InHandle"]["X"] < 0.0
+    assert sp_pts[1]["OutHandle"]["X"] == pytest.approx(-sp_pts[1]["InHandle"]["X"], abs=1e-6)
+    # Non-Bezier points store zero relative handle offsets (0, 0)
+    vec_cr, _ = g.create_node(
+        doc,
+        vtpl,
+        {"Spline": {"points": [[0.2, 0.3], [0.8, 0.7]], "interpolation": "CatmullRom"}},
+        name="PlainCR",
+    )
+    cr_pt = vec_cr["Spline"]["Points"]["$values"][0]
+    assert cr_pt["InHandle"] == {"X": 0.0, "Y": 0.0}
+    assert cr_pt["OutHandle"] == {"X": 0.0, "Y": 0.0}
+    assert splines.plain_spline2d(vec_cr["Spline"])["points"][0] == pytest.approx([0.2, 0.3], abs=1e-5)
+
+    mtn = add_node(doc, template("Mountain"))
+    sr, _ = g.create_node(
+        doc,
+        stpl,
+        {"RiverNodes": [[0.2, 0.1], [0.45, 0.4], [0.8, 0.9]]},
+        name="CanyonRiver",
+    )
+    rd, _ = g.create_node(
+        doc,
+        rtpl,
+        {"RoadWidth": 25.0, "points": [[0.1, 0.5], [0.5, 0.45], [0.9, 0.55]]},
+        name="CanyonRoad",
+    )
+    g.connect(doc, mtn["Id"], sr["Id"], "Out", "In")
+    g.connect(doc, mtn["Id"], rd["Id"], "Out", "In")
+    g.mark_export(doc, vec["Id"], vtpl, "vec", "EXR")
+
+    issues = validator.validate(doc, g3_cfg, tpls, for_build=True)
+    assert not [i for i in issues if i.level == "error"], issues
+
+    # Serialize + reload
+    reloaded = resolve(loads_raw(dumps(doc)))
+    re_nodes = reloaded["Assets"]["$values"][0]["Terrain"]["Nodes"].values()
+    re_vec = next(n for n in re_nodes if n["Name"] == "HeroPath")
+    assert len(re_vec["Spline"]["Points"]["$values"]) == 3
+
+    # to_spec -> from_spec round-trip preserves spline and paths
+    spec_warnings: list[str] = []
+    spec = g.to_spec(doc, tpls, "phase3_splines", spec_warnings)
+    rebuilt = g.from_spec(spec, tpls, g3_cfg)
+    r_nodes = {n["Name"]: n for n in rebuilt["Assets"]["$values"][0]["Terrain"]["Nodes"].values()}
+    assert len(r_nodes["HeroPath"]["Spline"]["Points"]["$values"]) == 3
+    assert len(r_nodes["CanyonRiver"]["RiverNodes"]["$values"]) == 3
+    assert len(r_nodes["CanyonRoad"]["RoadNodes"]["$values"]) == 3
+
+    # Invalid input raises cleanly
+    with pytest.raises(GaeaError):
+        splines.coerce_vector2_list([[0.5, 0.5]], "SRivers.RiverNodes")
+    with pytest.raises(GaeaError):
+        splines.coerce_spline2d({"points": [[0.1, 0.1], [0.9, 0.9]], "interpolation": "Bogus"})
+    with pytest.raises(GaeaError) as exc_info:
+        splines.coerce_spline2d({"points": [[0.1, 0.2], [0.9, 0.8]], "clsoed": True})
+    assert exc_info.value.code == "unknown_param"
+    with pytest.raises(GaeaError) as pt_err:
+        splines.coerce_spline2d({"points": [{"position": [0.2, 0.3], "in_handel": [0.1, 0.0]}, [0.8, 0.7]]})
+    assert pt_err.value.code == "unknown_param"
+    with pytest.raises(GaeaError) as xy_err:
+        splines.coerce_vector2_list([{"x": 0.2, "y": 0.3, "z": 0.4}, [0.8, 0.7]], "SRivers.RiverNodes")
+    assert xy_err.value.code == "unknown_param"
+
+    # Catalog detail metadata
+    nodes_cat = cat.get_catalog().nodes
+    if "Vector" in nodes_cat:
+        assert "spline" in _node_json(nodes_cat["Vector"])
+    if "SRivers" in nodes_cat:
+        assert "path" in _node_json(nodes_cat["SRivers"])
+    if "Road" in nodes_cat:
+        assert "path" in _node_json(nodes_cat["Road"])
+
+
+def test_construction_dynamic_ports_placements_and_spec_roundtrip(g3_cfg) -> None:
+    from gaea_mcp.core import catalog as cat
+    from gaea_mcp.core import constructor, validator
+    from gaea_mcp.core import graph as g
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.tools.catalog import _node_json
+
+    doc = new_terrain(g3_cfg)
+    tpls = _g3_phase3_templates()
+    ctpl = g.lookup_template(tpls, "Construction")
+    base = add_node(doc, template("Constant"))
+    mtn = add_node(doc, template("Mountain"))
+    vol = add_node(doc, template("Volcano"))
+    hil = add_node(doc, template("Mountain"))
+
+    cn, _ = g.create_node(
+        doc,
+        ctpl,
+        {
+            "Placements": [
+                {"source": 0, "x": 0.25, "y": 0.5, "scale": 0.35, "blend": "Glue2", "mask": "Round"},
+                {
+                    "SourceIndex": 1,
+                    "Transform": {"X": 0.75, "Y": 0.5, "HeightScale": 1.2},
+                    "Composition": {"BlendMode": "Max", "Operation": "Union", "MaskBias": 0.3},
+                },
+                {"source": 2, "x": 0.5, "y": 0.2, "scale_x": 0.4, "scale_y": 0.25, "grounding": "Adaptive"},
+            ]
+        },
+        name="Landforms",
+    )
+    assert cn["PortCount"] == 3
+    assert cn["ConstructionLayers"] == 3
+    # Color must fit signed 32-bit Int32 for Newtonsoft.Json deserialization in Gaea 3 Swarm
+    for pl in cn["Placements"]["$values"]:
+        assert -(2**31) <= pl["Color"] <= 2**31 - 1
+
+    g.connect(doc, base["Id"], cn["Id"], "Out", "In")
+    g.connect(doc, mtn["Id"], cn["Id"], "Out", "Terrain1")
+    g.connect(doc, vol["Id"], cn["Id"], "Out", "Terrain2")
+    g.connect(doc, hil["Id"], cn["Id"], "Out", "Terrain3")
+    g.mark_export(doc, cn["Id"], ctpl, "const", "EXR")
+
+    issues = validator.validate(doc, g3_cfg, tpls, for_build=False)
+    assert not [i for i in issues if i.level == "error"], issues
+    assert not [i for i in issues if i.code in ("unknown_port", "unconnected_placement")], issues
+
+    spec = g.to_spec(doc, tpls, "phase3_const")
+    rebuilt = g.from_spec(spec, tpls, g3_cfg)
+    r_vals = rebuilt["Assets"]["$values"][0]["Terrain"]["Nodes"].values()
+    r_cn = next(n for n in r_vals if n["Name"] == "Landforms")
+    assert r_cn["PortCount"] == 3
+    assert len(r_cn["Placements"]["$values"]) == 3
+    assert r_cn["Placements"]["$values"][0]["Composition"]["BlendMode"] == "Glue2"
+    assert r_cn["Placements"]["$values"][2]["Transform"]["Grounding"] == "Adaptive"
+
+    with pytest.raises(GaeaError):
+        constructor.coerce_placements([{"source": 0, "bogus_key": 1}])
+    empty_cn, _ = g.create_node(doc, ctpl, name="EmptyConst")
+    assert empty_cn["Placements"] == {"$values": []}
+    assert constructor.COMPOSITION_DEFAULTS["Threshold"] == 0.02
+    nodes_cat = cat.get_catalog().nodes
+    if "Construction" in nodes_cat:
+        cmeta = _node_json(nodes_cat["Construction"])
+        assert "placements" in cmeta
+        assert "Enterprise Floating" in cmeta["placements"]["license"]
+        assert "Professional" in cmeta["placements"]["license"]
+    assert any(i.code == "construction_swarm" for i in issues)
