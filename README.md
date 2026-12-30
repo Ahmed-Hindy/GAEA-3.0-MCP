@@ -20,7 +20,7 @@ headless with `Gaea.Swarm.exe`, and returns pictures and measurements so Claude 
 13 tools, short results (15 lines at most), MCP over stdio. No Gaea files are included: the server
 uses your own Gaea install at runtime.
 
-**Version 2.6.0** ([changelog](CHANGELOG.md) · [Feuille de route](ROADMAP.md)) · MIT
+**Version 2.6.0** ([changelog](CHANGELOG.md) · [Feuille de route](ROADMAP.md) · [v3.0 GUI audit](docs/v3_gui_feasibility.md)) · MIT
 
 **GAEA 3.0 - MCP** — Gaea 3.0 port, v2.x evolution & maintenance by **Jérôme Le Gousse** ([JLG-WOCFR-DEV/GAEA-3.0-MCP](https://github.com/JLG-WOCFR-DEV/GAEA-3.0-MCP)).
 Originally created for Gaea 2 by Thilothaman Viswesvaran — thiloth.studio@gmail.com. See [Gaea 3](#gaea-3) below.
