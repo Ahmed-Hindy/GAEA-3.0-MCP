@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from gaea_mcp import config as config_module
@@ -743,6 +744,334 @@ def test_v30_gui_feasibility_audit_report_and_tool(tmp_path: Path, g3_cfg) -> No
     assert len(reply.splitlines()) <= 15
 
 
+def _synthetic_archetype(kind: str, seed: int, size: int = 128) -> np.ndarray:
+    """Generate 10 distinct procedural terrain archetypes with seed-dependent layout."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float64) / float(size - 1)
+
+    def _fbm(octaves: int, base_freq: float, persistence: float = 0.5) -> np.ndarray:
+        out = np.zeros((size, size), dtype=np.float64)
+        amp = 1.0
+        freq = base_freq
+        for _ in range(octaves):
+            ang = rng.uniform(0.0, 2.0 * np.pi)
+            ph1 = rng.uniform(0.0, 2.0 * np.pi)
+            ph2 = rng.uniform(0.0, 2.0 * np.pi)
+            u = xx * np.cos(ang) + yy * np.sin(ang)
+            v = -xx * np.sin(ang) + yy * np.cos(ang)
+            out += amp * (np.sin(2.0 * np.pi * freq * u + ph1) * np.cos(2.0 * np.pi * freq * v + ph2))
+            freq *= 2.03
+            amp *= persistence
+        return out
+
+    if kind == "alpine_peaks":
+        # Sharp ridged peaks with high relief and steep slopes.
+        h = np.clip(1.0 - np.abs(_fbm(5, 2.5, 0.55)), 0.0, 1.0) ** 2.2
+    elif kind == "rolling_hills":
+        # Smooth, low-frequency gentle undulations.
+        h = 0.35 + 0.18 * _fbm(2, 1.5, 0.4)
+    elif kind == "narrow_canyon":
+        # High flat plateau incised by a deep narrow slot canyon.
+        cx = rng.uniform(0.35, 0.65)
+        wiggle = 0.04 * np.sin(2.0 * np.pi * yy * 2.0 + rng.uniform(0, 6.28))
+        dist = np.abs(xx - (cx + wiggle))
+        h = 0.85 - 0.78 * np.exp(-((dist / 0.06) ** 2)) + 0.02 * _fbm(3, 4.0, 0.45)
+    elif kind == "volcano_cone":
+        # Single conical peak with a sunken caldera at the summit.
+        cx, cy = rng.uniform(0.35, 0.65), rng.uniform(0.35, 0.65)
+        r = np.hypot(xx - cx, yy - cy)
+        cone = np.clip(1.0 - r * 2.2, 0.0, 1.0) ** 1.3
+        caldera = 0.35 * np.exp(-((r / 0.08) ** 2))
+        h = cone - caldera + 0.02 * _fbm(3, 5.0, 0.4)
+    elif kind == "flat_mesa":
+        # Broad flat top + flat desert floor separated by steep cliff escarpment.
+        cx, cy = rng.uniform(0.4, 0.6), rng.uniform(0.4, 0.6)
+        r = np.hypot(xx - cx, yy - cy) + 0.04 * _fbm(2, 3.0, 0.5)
+        h = 0.1 + 0.75 / (1.0 + np.exp((r - 0.28) * 38.0))
+    elif kind == "linear_dunes":
+        # Strongly anisotropic parallel sand-dune wave trains.
+        ang = rng.uniform(0.0, np.pi)
+        u = xx * np.cos(ang) + yy * np.sin(ang)
+        ph = rng.uniform(0.0, 2.0 * np.pi)
+        wave = np.sin(2.0 * np.pi * 9.0 * u + ph)
+        h = 0.25 + 0.12 * (0.6 * wave + 0.4 * np.abs(wave))
+    elif kind == "crater_field":
+        # Flat plain punctuated by circular impact craters with raised rims.
+        h = np.full((size, size), 0.45, dtype=np.float64) + 0.015 * _fbm(2, 4.0, 0.4)
+        for _ in range(7):
+            cx, cy = rng.uniform(0.15, 0.85), rng.uniform(0.15, 0.85)
+            rad = rng.uniform(0.07, 0.12)
+            r = np.hypot(xx - cx, yy - cy) / rad
+            bowl = -0.25 * np.clip(1.0 - r * r, 0.0, 1.0)
+            rim = 0.10 * np.exp(-(((r - 1.0) / 0.22) ** 2))
+            h += bowl + rim
+    elif kind == "terraced_steps":
+        # Quantized horizontal elevation benches.
+        ramp = 0.6 * xx + 0.4 * yy + 0.15 * _fbm(2, 1.5, 0.5)
+        ramp = (ramp - ramp.min()) / max(ramp.max() - ramp.min(), 1e-6)
+        h = np.floor(ramp * 6.0) / 6.0 + 0.01 * _fbm(2, 6.0, 0.4)
+    elif kind == "coastal_slope":
+        # Large flat submerged shelf rising into a gentle coastal landmass.
+        ang = rng.uniform(0.0, 2.0 * np.pi)
+        shore = (xx - 0.5) * np.cos(ang) + (yy - 0.5) * np.sin(ang) + 0.08 * _fbm(2, 2.0, 0.5)
+        h = np.clip(shore * 1.4, 0.0, 1.0) ** 1.1
+    else:  # rough_badlands
+        # High-frequency jagged eroded gullies across the whole tile.
+        h = 0.5 + 0.22 * _fbm(6, 7.0, 0.72)
+
+    h = np.clip(h, 0.0, 1.0)
+    return h.astype(np.float32)
+
+
+def test_terrain_similarity_descriptors_invariance_and_10_archetype_benchmark() -> None:
+    from gaea_mcp.core import similarity
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.core.scale import TerrainScale
+
+    scale = TerrainScale(5000.0, 1200.0)
+    base = _synthetic_archetype("alpine_peaks", seed=101)
+    fp_base = similarity.compute_fingerprint(base, scale)
+
+    # Identical heightmap scores exact 1.0.
+    same = similarity.compare_fingerprints(fp_base, fp_base)
+    assert same["score"] == 1.0 and same["same_scale"] and same["same_resolution"] and not same["warnings"]
+
+    # 90-degree rotation + circular shift remains highly similar.
+    transformed = np.roll(np.rot90(base), shift=(21, -17), axis=(0, 1))
+    rot_cmp = similarity.compare_fingerprints(fp_base, similarity.compute_fingerprint(transformed, scale))
+    assert rot_cmp["score"] >= 0.85, rot_cmp
+
+    # Scale and resolution mismatches emit explicit warnings.
+    small = base[::2, ::2]
+    diff_scale = similarity.compare_fingerprints(
+        fp_base, similarity.compute_fingerprint(small, TerrainScale(10000.0, 2500.0))
+    )
+    assert not diff_scale["same_scale"] and not diff_scale["same_resolution"]
+    assert len(diff_scale["warnings"]) == 2
+
+    # Invalid inputs raise bad_heightmap / unnormalized_heightmap.
+    with pytest.raises(GaeaError) as bad_dim:
+        similarity.compute_fingerprint(np.zeros((32, 32, 3), dtype=np.float32), scale)
+    assert bad_dim.value.code == "bad_heightmap"
+    bad_nan = base.copy()
+    bad_nan[0, 0] = np.nan
+    with pytest.raises(GaeaError) as bad_val:
+        similarity.compute_fingerprint(bad_nan, scale)
+    assert bad_val.value.code == "bad_heightmap"
+    with pytest.raises(GaeaError) as raw_m:
+        similarity.compute_fingerprint(np.linspace(300.0, 1500.0, 64 * 64).reshape(64, 64), scale)
+    assert raw_m.value.code == "unnormalized_heightmap"
+
+    # Non-square 2:1 45-degree plane keeps identical slope distribution to a square 45-degree plane.
+    yy_sq, _ = np.mgrid[0:64, 0:64].astype(np.float32)
+    yy_ns, _ = np.mgrid[0:64, 0:128].astype(np.float32)
+    sq_plane = yy_sq / 63.0
+    ns_plane = yy_ns / 63.0  # same dy/row -> same 45-deg slope with square pixels
+    fp_sq = similarity.compute_fingerprint(sq_plane, TerrainScale(630.0, 630.0))
+    fp_ns = similarity.compute_fingerprint(ns_plane, TerrainScale(1270.0, 630.0))
+    ns_cmp = similarity.compare_fingerprints(fp_sq, fp_ns)
+    assert ns_cmp["components"]["slope"] >= 0.99, ns_cmp
+
+    # Inverted canyon (1 - canyon) separates cleanly from upright canyon via signed polarity.
+    canyon = _synthetic_archetype("narrow_canyon", seed=11)
+    canyon_inv = 1.0 - canyon
+    inv_cmp = similarity.compare_fingerprints(
+        similarity.compute_fingerprint(canyon, scale),
+        similarity.compute_fingerprint(canyon_inv, scale),
+    )
+    assert inv_cmp["components"]["polarity"] < 0.5, inv_cmp
+    assert inv_cmp["score"] < 0.92, inv_cmp
+
+    # Roadmap v2.8 Step A criterion: correct archetype in top-3 for >= 8/10 synthetic references.
+    archetypes = (
+        "alpine_peaks",
+        "rolling_hills",
+        "narrow_canyon",
+        "volcano_cone",
+        "flat_mesa",
+        "linear_dunes",
+        "crater_field",
+        "terraced_steps",
+        "coastal_slope",
+        "rough_badlands",
+    )
+    candidates = [(k, _synthetic_archetype(k, seed=200 + i), scale) for i, k in enumerate(archetypes)]
+    top3_hits = 0
+    for i, kind in enumerate(archetypes):
+        ref = _synthetic_archetype(kind, seed=100 + i)
+        ranked = similarity.rank_candidates((kind, ref, scale), candidates)
+        top3_labels = [r["label"] for r in ranked[:3]]
+        if kind in top3_labels:
+            top3_hits += 1
+    assert top3_hits >= 8, f"Expected >= 8/10 top-3 archetype matches, got {top3_hits}/10"
+
+
+def test_preview_compare_similarity_mode(cfg, tmp_path: Path) -> None:
+    from PIL import Image
+
+    from gaea_mcp.tools.preview import make_preview
+
+    def _save_png16(name: str, arr: np.ndarray) -> Path:
+        p = tmp_path / f"{name}.png"
+        Image.fromarray(np.round(np.clip(arr, 0.0, 1.0) * 65535.0).astype(np.uint16)).save(p)
+        return p
+
+    ref = _save_png16("ref_canyon", _synthetic_archetype("narrow_canyon", seed=11))
+    good = _save_png16("cand_canyon", _synthetic_archetype("narrow_canyon", seed=29))
+    bad = _save_png16("cand_dunes", _synthetic_archetype("linear_dunes", seed=37))
+
+    raw = make_preview(
+        "compare",
+        file=str(ref),
+        others=[str(bad), str(good)],
+        mode="similarity",
+        detail=True,
+        width_m=5000.0,
+        relief_m=1200.0,
+    )
+    parsed = json.loads(raw)
+    assert len(parsed["rankings"]) == 2
+    assert parsed["label"] == "ref_canyon.png"
+    assert parsed["rankings"][0]["file"] == str(good)
+    assert parsed["rankings"][0]["label"] == "cand_canyon.png"
+    assert parsed["rankings"][1]["label"] == "cand_dunes.png"
+    assert parsed["rankings"][0]["score"] > parsed["rankings"][1]["score"]
+
+    res = make_preview(
+        "compare",
+        file=str(ref),
+        others=[str(bad), str(good)],
+        mode="similarity",
+        detail=False,
+        width_m=5000.0,
+        relief_m=1200.0,
+    )
+    assert isinstance(res, list) and len(res) == 2
+    assert "similarity to ref_canyon.png" in res[0]
+    assert "#1 cand_canyon.png" in res[0] and "#2 cand_dunes.png" in res[0]
+    assert "pol " in res[0]
+
+    from gaea_mcp.core.errors import GaeaError
+
+    with pytest.raises(GaeaError) as bad_mode:
+        make_preview("image", file=str(ref), mode="similarity")
+    assert bad_mode.value.code == "bad_mode"
+
+    # Separate build folders with the same output filename must label by build name, not Height_Out.png.
+    ref_dir = tmp_path / "build_ref"
+    a_dir = tmp_path / "build_a"
+    b_dir = tmp_path / "build_b"
+    for d, kind, seed in (
+        (ref_dir, "narrow_canyon", 11),
+        (a_dir, "narrow_canyon", 29),
+        (b_dir, "linear_dunes", 37),
+    ):
+        d.mkdir()
+        arr = _synthetic_archetype(kind, seed=seed)
+        Image.fromarray(np.round(np.clip(arr, 0.0, 1.0) * 65535.0).astype(np.uint16)).save(
+            d / "Height_Out.png"
+        )
+    same_name_raw = make_preview(
+        "compare",
+        file=str(ref_dir / "Height_Out.png"),
+        others=[str(b_dir / "Height_Out.png"), str(a_dir / "Height_Out.png")],
+        mode="similarity",
+        detail=True,
+        width_m=5000.0,
+        relief_m=1200.0,
+    )
+    sn = json.loads(same_name_raw)
+    assert sn["label"] == "build_ref"
+    assert sn["rankings"][0]["label"] == "build_a"
+    assert sn["rankings"][1]["label"] == "build_b"
+def test_native_macro_archive_validation_and_inspection(tmp_path: Path, g3_cfg) -> None:
+    import zipfile
+
+    from gaea_mcp.core import native_macro
+    from gaea_mcp.tools.files import inspect_macro
+
+    def _write_macro(path: Path, meta: dict, data: bytes = b"payload", extra: list[tuple[str, bytes]] = ()):
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("metadata.json", json.dumps(meta))
+            if data is not None:
+                zf.writestr("data.bin", data)
+            for name, content in extra:
+                zf.writestr(name, content)
+
+    # Zip-slip archive is rejected.
+    bad_zip = tmp_path / "zipslip.macro"
+    _write_macro(
+        bad_zip,
+        {"Id": "m-bad", "Name": "Evil"},
+        extra=[("../evil.bin", b"boom")],
+    )
+    bad_info = native_macro.validate_native_macro(bad_zip, g3_cfg)
+    assert not bad_info["valid"]
+    assert any("unsafe" in e for e in bad_info["errors"])
+
+    # Missing data.bin and missing Id/Name are rejected.
+    no_bin = tmp_path / "nobin.macro"
+    with zipfile.ZipFile(no_bin, "w") as zf:
+        zf.writestr("metadata.json", json.dumps({"Id": "m-nobin", "Name": "NoBin"}))
+    assert not native_macro.validate_native_macro(no_bin, g3_cfg)["valid"]
+
+    no_id = tmp_path / "noid.macro"
+    _write_macro(no_id, {"Description": "missing id and name"})
+    assert not native_macro.validate_native_macro(no_id, g3_cfg)["valid"]
+
+    # Valid .macro with real MacroMetadata fields reports no fabricated ports/variables.
+    macro_dir = g3_cfg.gaea_path / "Data" / "Macros"
+    macro_dir.mkdir(parents=True, exist_ok=True)
+    # A corrupt installed .macro whose metadata.json is a JSON list must not break inspecting others.
+    bad_installed = macro_dir / "broken_list.macro"
+    with zipfile.ZipFile(bad_installed, "w") as zf:
+        zf.writestr("metadata.json", json.dumps(["not", "a", "dict"]))
+        zf.writestr("data.bin", b"x")
+    dep_path = macro_dir / "helper.macro"
+    _write_macro(dep_path, {"Id": "macro-dep-1", "Name": "Helper", "Version": "1.0", "GaeaVersion": "3.0.0"})
+
+    valid_path = tmp_path / "canyon.macro"
+    _write_macro(
+        valid_path,
+        {
+            "Id": "macro-canyon-001",
+            "Name": "CanyonKit",
+            "Author": "Test",
+            "URL": "https://example.com",
+            "Version": "1.2",
+            "Source": "User",
+            "GaeaVersion": "3.0.0.3000",
+            "Description": "Test canyon macro",
+            "SearchString": "canyon",
+            "DependentMacros": ["macro-dep-1", "macro-missing-99"],
+        },
+    )
+    info = native_macro.validate_native_macro(valid_path, g3_cfg)
+    assert info["valid"] is True
+    assert info["id"] == "macro-canyon-001"
+    assert info["name"] == "CanyonKit"
+    assert info["author"] == "Test"
+    assert info["url"] == "https://example.com"
+    assert info["source"] == "User"
+    assert info["searchstring"] == "canyon"
+    assert info["missing_dependencies"] == ["macro-missing-99"]
+    assert info["in_gaea_folder"] is False
+    assert "ports" not in info and "variables" not in info
+
+    # GaeaVersion newer than installed reports version_compatible=False and a clear warning.
+    future_path = tmp_path / "future.macro"
+    _write_macro(
+        future_path,
+        {"Id": "macro-future", "Name": "Future", "GaeaVersion": "9.0.0.0"},
+    )
+    f_info = native_macro.validate_native_macro(future_path, g3_cfg)
+    assert f_info["version_compatible"] is False
+    assert any("9.0.0.0" in w for w in f_info["warnings"])
+
+    # files.inspect_macro returns the validated JSON for .macro archives.
+    inspected = json.loads(inspect_macro(str(valid_path)))
+    assert inspected["kind"] == "native" and inspected["valid"] is True
+    assert inspected["id"] == "macro-canyon-001"
 def _g3_phase3_templates():
     from gaea_mcp.core.catalog import norm
     from gaea_mcp.core.templates import NodeTemplate, Templates, get_templates
