@@ -1344,3 +1344,361 @@ def test_construction_dynamic_ports_placements_and_spec_roundtrip(g3_cfg) -> Non
         assert "Enterprise Floating" in cmeta["placements"]["license"]
         assert "Professional" in cmeta["placements"]["license"]
     assert any(i.code == "construction_swarm" for i in issues)
+def test_canopy_height_model_mask_coverage_within_2pct_and_scatter_csv(tmp_path: Path) -> None:
+    import csv
+
+    import numpy as np
+    import tifffile
+
+    from gaea_mcp.core import canopy
+
+    # Synthetic 64x64 CHM (1.0 m/px) with 3 distinct tree crowns above 2.0 m
+    chm = np.zeros((64, 64), dtype=np.float32)
+    yy, xx = np.ogrid[:64, :64]
+    for cy, cx, radius, height in ((16, 16, 5, 18.5), (32, 40, 6, 24.0), (50, 22, 4, 12.2)):
+        dist = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+        crown = np.maximum(0.0, height * (1.0 - dist / radius))
+        chm = np.maximum(chm, crown.astype(np.float32))
+
+    chm_path = tmp_path / "chm.tif"
+    tifffile.imwrite(
+        chm_path,
+        chm,
+        extratags=[
+            (33550, "d", 3, (1.0, 1.0, 0.0), True),
+            (33922, "d", 6, (0.0, 0.0, 0.0, 500000.0, 5000000.0, 0.0), True),
+            (34735, "H", 16, (1, 1, 0, 3, 1024, 0, 1, 1, 3072, 0, 1, 32631, 3076, 0, 1, 9001), True),
+        ],
+    )
+    res = canopy.process_canopy(chm_path, tmp_path / "out", "forest", min_height_m=2.0, min_spacing_m=6.0)
+    assert Path(res["mask_file"]).is_file()
+    assert Path(res["points_csv"]).is_file()
+    assert res["coverage_within_2pct"] is True
+    assert res["coverage_delta_pct"] <= 2.0
+    assert res["point_count"] >= 3
+    assert res["max_canopy_m"] == pytest.approx(24.0, abs=0.1)
+
+    with Path(res["points_csv"]).open("r", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == res["point_count"]
+    assert set(rows[0].keys()) == {"x_m", "y_m", "u", "v", "height_m"}
+
+
+def test_dem_triangulation_facet_detector_flags_flat_sloped_planes(tmp_path: Path) -> None:
+    import numpy as np
+    import tifffile
+
+    from gaea_mcp.core import facets
+
+    # Curved hill with an embedded flat sloped planar patch (TIN facet)
+    yy, xx = np.mgrid[0:64, 0:64].astype(np.float32)
+    dem = 100.0 + 40.0 * np.sin(xx / 10.0) * np.cos(yy / 10.0)
+    dem[20:36, 20:36] = 110.0 + 0.35 * (xx[20:36, 20:36] - 20.0)
+
+    dem_path = tmp_path / "dem_facets.tif"
+    tifffile.imwrite(
+        dem_path,
+        dem,
+        extratags=[
+            (33550, "d", 3, (2.0, 2.0, 0.0), True),
+            (33922, "d", 6, (0.0, 0.0, 0.0, 960000.0, 6300000.0, 0.0), True),
+            (34735, "H", 16, (1, 1, 0, 3, 1024, 0, 1, 1, 3072, 0, 1, 2154, 3076, 0, 1, 9001), True),
+        ],
+    )
+    res = facets.detect_dem_facets(dem_path, tmp_path / "out", "dem", min_area_px=12, min_slope_deg=3.0)
+    assert Path(res["mask_file"]).is_file()
+    assert res["facet_regions"] >= 1
+    assert res["facet_pixels"] >= 50
+    assert res["facet_cover_pct"] > 1.0
+
+
+def test_gps_camera_lambert93_and_utm_projection_roundtrip() -> None:
+    from gaea_mcp.core import geocam
+    from gaea_mcp.core.errors import GaeaError
+
+    # EPSG:2154 origin definition: (46.5°N, 3.0°E) -> (700000.0, 6600000.0) exact
+    e0, n0 = geocam.project_wgs84(46.5, 3.0, 2154)
+    assert e0 == pytest.approx(700000.0, abs=0.01)
+    assert n0 == pytest.approx(6600000.0, abs=0.01)
+
+    # Point Sublime (Verdon Gorge, France) — Lambert-93 ~ (967800, 6305139)
+    e93, n93 = geocam.project_wgs84(43.7945, 6.3270, 2154)
+    assert 967000.0 < e93 < 970000.0
+    assert 6304000.0 < n93 < 6306500.0
+
+    # Zion Canyon (Utah, USA) — UTM Zone 12N (EPSG:32612) ~ (325500, 4125000)
+    ez, nz = geocam.project_wgs84(37.2590, -112.9510, 32612)
+    assert 324000.0 < ez < 329000.0
+    assert 4122000.0 < nz < 4129000.0
+
+    cam = geocam.gps_to_scene_camera(
+        43.7945,
+        6.3270,
+        90.0,  # looking due east
+        {"epsg": 2154, "center_easting": e93, "center_northing": n93, "width_m": 4000.0},
+        eye_height_m=15.0,
+        target_distance_m=1000.0,
+    )
+    assert cam["inside_tile"] is True
+    assert cam["eye"] == [0.5, 0.5]
+    assert cam["target"][0] == pytest.approx(0.75, abs=1e-4)
+    assert cam["target"][1] == pytest.approx(0.5, abs=1e-4)
+    assert cam["houdini"]["ry_deg"] == -90.0
+
+    with pytest.raises(GaeaError) as exc_info:
+        geocam.project_wgs84(43.79, 6.32, 99999)
+    assert exc_info.value.code == "unsupported_epsg"
+
+
+def test_pr9_review_regressions_facets_canopy_gps_and_file_safety(cfg, tmp_path: Path) -> None:
+    import csv
+    import math
+
+    import numpy as np
+    import tifffile
+    from PIL import Image
+
+    from gaea_mcp.core import canopy, facets, geocam
+    from gaea_mcp.core import images as im
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.core.images import write_sidecar
+    from gaea_mcp.tools.preview import make_preview
+
+    # 1. Facets: east-west and north-south curved slopes both return 0 facet pixels.
+    yy, xx = np.mgrid[0:64, 0:64].astype(np.float64)
+    ew = (100.0 + 30.0 * np.sin(xx / 6.0)).astype(np.float32)
+    ns = (100.0 + 30.0 * np.sin(yy / 6.0)).astype(np.float32)
+    for tag, arr in (("ew", ew), ("ns", ns)):
+        p = tmp_path / f"{tag}.tif"
+        tifffile.imwrite(
+            p,
+            arr,
+            extratags=[(33550, "d", 3, (1.0, 1.0, 0.0), True)],
+        )
+        res = facets.detect_dem_facets(p, tmp_path / "f_out", tag, min_area_px=4, min_slope_deg=3.0)
+        assert res["facet_pixels"] == 0, (tag, res)
+
+    # 20-deg float32 plane at 1500 m altitude with 0.5 m spacing must still be detected.
+    plane_1500 = (1500.0 + 0.5 * math.tan(math.radians(20.0)) * xx).astype(np.float32)
+    p1500 = tmp_path / "plane1500.tif"
+    tifffile.imwrite(
+        p1500,
+        plane_1500,
+        extratags=[(33550, "d", 3, (0.5, 0.5, 0.0), True)],
+    )
+    r1500 = facets.detect_dem_facets(p1500, tmp_path / "f_out", "p1500", min_area_px=12, min_slope_deg=3.0)
+    assert r1500["facet_cover_pct"] > 90.0, r1500
+
+    # 2. Canopy: 16 isolated cone trees -> exactly 16 peaks with pairwise distance >= min_spacing_m.
+    chm = np.zeros((128, 128), dtype=np.float32)
+    gy, gx = np.ogrid[:128, :128]
+    for ri in range(4):
+        for ci in range(4):
+            cy, cx = 16 + ri * 32, 16 + ci * 32
+            dist = np.sqrt((gy - cy) ** 2 + (gx - cx) ** 2)
+            crown = np.maximum(0.0, 18.0 * (1.0 - dist / 6.0)).astype(np.float32)
+            chm = np.maximum(chm, crown)
+    chm_p = tmp_path / "cones16.tif"
+    tifffile.imwrite(chm_p, chm, extratags=[(33550, "d", 3, (1.0, 1.0, 0.0), True)])
+    rc = canopy.process_canopy(chm_p, tmp_path / "c_out", "cones16", min_height_m=2.0, min_spacing_m=4.0)
+    assert rc["point_count"] == 16 and rc["total_peaks_found"] == 16 and not rc["capped"], rc
+    with Path(rc["points_csv"]).open("r", encoding="utf-8") as fh:
+        pts = [(float(r["x_m"]), float(r["y_m"])) for r in csv.DictReader(fh)]
+    for i in range(len(pts)):
+        for j in range(i + 1, len(pts)):
+            assert math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]) >= 4.0
+
+    # Cap triggers spatial thinning + capped=True + note.
+    rc_cap = canopy.process_canopy(
+        chm_p, tmp_path / "c_out", "cones16_cap", min_height_m=2.0, min_spacing_m=4.0, max_points=6
+    )
+    assert rc_cap["capped"] is True and rc_cap["total_peaks_found"] == 16 and rc_cap["point_count"] == 6
+    assert any("capped from 16 to 6" in n for n in rc_cap["notes"])
+
+    # 3. GPS: uses DEM auto_width_m (1536 m), not Gaea terrain width (5000 m), rejects out-of-tile & rotated.
+    bdir = tmp_path / "gps_build"
+    bdir.mkdir()
+    hpath = bdir / "Height_Out.png"
+    hm_arr = np.round(np.clip(0.2 + 0.5 * (xx / 63.0), 0.0, 1.0) * 65535.0).astype(np.uint16)
+    Image.fromarray(hm_arr).save(hpath)
+    src_dem = tmp_path / "dem_1536.png"
+    Image.fromarray(hm_arr).save(src_dem)
+    e_c, n_c = geocam.project_wgs84(43.7945, 6.3270, 2154)
+    # 1536 m wide DEM: corner easting = center - 768, northing = center + 768
+    write_sidecar(
+        src_dem,
+        {
+            "crs": {"epsg": 2154, "model_type": "projected"},
+            "origin": [e_c - 768.0, n_c + 768.0],
+            "pixel_spacing": [3.0, -3.0],
+            "raster_px": [512, 512],
+            "auto_width_m": 1536.0,
+            "has_rotation": False,
+        },
+    )
+    from gaea_mcp.core.serializer import write_terrain
+
+    tdoc = new_terrain(cfg)
+    nodes(tdoc)["101"] = {
+        "Id": 101,
+        "Name": "Import",
+        "$type": "QuadSpinner.Gaea.Nodes.File, Gaea.Nodes",
+        "Filename": str(src_dem),
+        "Ports": {"$values": []},
+    }
+    write_terrain(tdoc, bdir / ".build.terrain", cfg=cfg)
+    (bdir / "build_manifest.json").write_text(
+        json.dumps({"scale": {"width_m": 5000.0, "relief_m": 1000.0}}),
+        encoding="utf-8",
+    )
+    # Point 384 m east of center must land at u = 0.75 (384 / 1536 = 0.25) -> NOT 0.577.
+    # Compute lat/lon for point near easting + 384 m (approx +0.00478 deg lon at 43.7945N).
+    res_gps = make_preview("render3d", file=str(hpath), gps=[43.7945, 6.33178], azimuth=90.0, size=128)
+    assert isinstance(res_gps, list) and "gps camera:" in res_gps[0]
+    assert "houdini (" in res_gps[0] and "blender (" in res_gps[0]
+    assert "0.7" in res_gps[0]  # u around 0.75, not 0.577
+
+    # Out-of-tile GPS (Paris) must fail cleanly.
+    with pytest.raises(GaeaError) as out_err:
+        make_preview("render3d", file=str(hpath), gps=[48.8566, 2.3522], size=128)
+    assert out_err.value.code == "gps_outside_tile"
+
+    # gps on image action and gps+eye must fail cleanly.
+    with pytest.raises(GaeaError) as act_err:
+        make_preview("image", file=str(hpath), gps=[43.7945, 6.3270])
+    assert act_err.value.code == "bad_arguments"
+    with pytest.raises(GaeaError) as eye_err:
+        make_preview("render3d", file=str(hpath), gps=[43.7945, 6.3270], eye=[0.5, 0.5])
+    assert eye_err.value.code == "bad_arguments"
+
+    # Rotated GeoTIFF must fail cleanly.
+    write_sidecar(
+        src_dem,
+        {
+            "crs": {"epsg": 2154, "model_type": "projected"},
+            "origin": [e_c - 768.0, n_c + 768.0],
+            "pixel_spacing": [3.0, -3.0],
+            "raster_px": [512, 512],
+            "auto_width_m": 1536.0,
+            "has_rotation": True,
+        },
+    )
+    with pytest.raises(GaeaError) as rot_err:
+        make_preview("render3d", file=str(hpath), gps=[43.7945, 6.3270], size=128)
+    assert rot_err.value.code == "rotated_raster"
+
+    # Taller-than-wide DEM cropped to square auto_width_m=512 uses 512 m for both axes.
+    write_sidecar(
+        src_dem,
+        {
+            "crs": {"epsg": 2154, "model_type": "projected"},
+            "origin": [e_c - 256.0, n_c + 512.0],
+            "pixel_spacing": [2.0, -2.0],
+            "raster_px": [256, 512],
+            "auto_width_m": 512.0,
+            "has_rotation": False,
+        },
+    )
+    # 150 m north of center -> v = 0.5 - 150/512 ≈ 0.207 (not 0.354).
+    res_tall = make_preview("render3d", file=str(hpath), gps=[43.79585, 6.3270], azimuth=0.0, size=128)
+    assert isinstance(res_tall, list) and "0.2" in res_tall[0]
+    # 300 m north of center is in the cropped-away region (> 256 m) -> must raise gps_outside_tile.
+    with pytest.raises(GaeaError) as crop_err:
+        make_preview("render3d", file=str(hpath), gps=[43.7972, 6.3270], azimuth=0.0, size=128)
+    assert crop_err.value.code == "gps_outside_tile"
+    # gps combined with target must raise bad_arguments.
+    with pytest.raises(GaeaError) as tgt_err:
+        make_preview("render3d", file=str(hpath), gps=[43.7945, 6.3270], target=[0.5, 0.5], size=128)
+    assert tgt_err.value.code == "bad_arguments"
+
+    # 4. File safety: clean_name rejects traversal and repeated calls do not overwrite.
+    import asyncio
+
+    from mcp.client.client import Client
+
+    from gaea_mcp.core.sandbox import clean_name
+    from gaea_mcp.server import mcp
+
+    with pytest.raises(GaeaError) as bad_n:
+        clean_name("../../../x")
+    assert bad_n.value.code == "bad_name"
+
+    async def _test_images_safety() -> None:
+        async with Client(mcp) as client:
+            bad = (
+                await client.call_tool(
+                    "images",
+                    {"action": "make_mask", "image_path": str(chm_p), "mode": "canopy", "name": "../../../x"},
+                )
+            ).content[0].text
+            assert "bad_name" in bad
+            c1 = json.loads(
+                (
+                    await client.call_tool(
+                        "images",
+                        {
+                            "action": "make_mask",
+                            "image_path": str(chm_p),
+                            "mode": "canopy",
+                            "name": "repeat_test",
+                            "detail": True,
+                        },
+                    )
+                )
+                .content[0]
+                .text
+            )
+            c2 = json.loads(
+                (
+                    await client.call_tool(
+                        "images",
+                        {
+                            "action": "make_mask",
+                            "image_path": str(chm_p),
+                            "mode": "canopy",
+                            "name": "repeat_test",
+                            "detail": True,
+                        },
+                    )
+                )
+                .content[0]
+                .text
+            )
+            assert c1["mask_file"] != c2["mask_file"]
+            assert c1["points_csv"] != c2["points_csv"]
+            assert Path(c1["mask_file"]).parent == im.inputs_dir(cfg).resolve()
+            f1 = json.loads(
+                (
+                    await client.call_tool(
+                        "images",
+                        {
+                            "action": "make_mask",
+                            "image_path": str(p1500),
+                            "mode": "facets",
+                            "name": "repeat_f",
+                            "detail": True,
+                        },
+                    )
+                )
+                .content[0]
+                .text
+            )
+            f2 = json.loads(
+                (
+                    await client.call_tool(
+                        "images",
+                        {
+                            "action": "make_mask",
+                            "image_path": str(p1500),
+                            "mode": "facets",
+                            "name": "repeat_f",
+                            "detail": True,
+                        },
+                    )
+                )
+                .content[0]
+                .text
+            )
+            assert f1["mask_file"] != f2["mask_file"]
+
+    asyncio.run(_test_images_safety())

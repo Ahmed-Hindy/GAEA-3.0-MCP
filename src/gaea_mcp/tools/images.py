@@ -15,10 +15,11 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from ..config import get_config
+from ..core import canopy, facets
 from ..core import housekeeping as hk
 from ..core import images as im
 from ..core.errors import GaeaError
-from ..core.sandbox import resolve_terrain
+from ..core.sandbox import clean_name, resolve_terrain
 from ..core.swarm import ACTIVE, get_manager
 from ..strict import make_strict
 from .common import guard, need, reply, size_lines, to_json
@@ -232,12 +233,20 @@ def register(mcp: MCPServer) -> None:
         ] = "pad",
         normalise: Annotated[bool, Field(description="prepare: stretch the values to 0..1")] = False,
         mode: Annotated[
-            Literal["height", "slope", "river"],
+            Literal["height", "slope", "river", "canopy", "facets"],
             Field(
-                description="make_mask: what is measured; river: the bed followed from edge to edge, "
-                "written with a height map whose bed is opened"
+                description="make_mask: height | slope | river | canopy (CHM mask+CSV) | facets (TIN mask)"
             ),
         ] = "height",
+        min_height_m: Annotated[
+            float, Field(ge=0, le=200, description="canopy: minimum tree height in metres")
+        ] = 2.0,
+        min_spacing_m: Annotated[
+            float, Field(gt=0, le=200, description="canopy: minimum scatter spacing in metres")
+        ] = 4.0,
+        max_height_m: Annotated[
+            float | None, Field(gt=0, le=500, description="canopy: height scale for non-GeoTIFF CHM")
+        ] = None,
         river_from: Annotated[
             list[float] | None,
             Field(
@@ -299,6 +308,68 @@ def register(mcp: MCPServer) -> None:
                 source = need(image_path, "image_path", action)
                 if mode == "river":
                     return river_mask(source, name, depth_m, river_from, river_to, width_m, relief_m, detail)
+                if mode == "canopy":
+                    cfg = get_config()
+                    folder = im.inputs_dir(cfg)
+                    base_name = clean_name(name) if name else clean_name(Path(source).stem)
+                    out_name = base_name
+                    n = 2
+                    while (folder / f"{out_name}_canopy_mask.png").exists() or (
+                        folder / f"{out_name}_canopy_points.csv"
+                    ).exists():
+                        out_name = f"{base_name}_{n}"
+                        n += 1
+                    res = canopy.process_canopy(
+                        source,
+                        folder,
+                        out_name,
+                        min_height_m=min_height_m,
+                        min_spacing_m=min_spacing_m,
+                        width_m=width_m,
+                        max_height_m=max_height_m,
+                        cfg=cfg,
+                    )
+                    if detail:
+                        return to_json(res)
+                    return reply(
+                        [
+                            f"canopy mask: {res['mask_file']} ({res['width_px']}x{res['height_px']})",
+                            f"points csv: {res['points_csv']} ({res['point_count']} crown peaks, "
+                            f"max {res['max_canopy_m']:g} m)",
+                            f"coverage >= {res['min_height_m']:g} m: source {res['source_cover_pct']:g}%, "
+                            f"mask {res['mask_cover_pct']:g}% (delta {res['coverage_delta_pct']:g}%, "
+                            f"{'PASS' if res['coverage_within_2pct'] else 'WARN'})",
+                            *(f"note: {n}" for n in res["notes"]),
+                        ]
+                    )
+                if mode == "facets":
+                    cfg = get_config()
+                    folder = im.inputs_dir(cfg)
+                    base_name = clean_name(name) if name else clean_name(Path(source).stem)
+                    out_name = base_name
+                    n = 2
+                    while (folder / f"{out_name}_facet_mask.png").exists():
+                        out_name = f"{base_name}_{n}"
+                        n += 1
+                    res = facets.detect_dem_facets(
+                        source,
+                        folder,
+                        out_name,
+                        width_m=width_m,
+                        relief_m=relief_m,
+                        cfg=cfg,
+                    )
+                    if detail:
+                        return to_json(res)
+                    return reply(
+                        [
+                            f"facet mask: {res['mask_file']} ({res['width_px']}x{res['height_px']})",
+                            f"regions: {res['facet_regions']} ({res['facet_pixels']} px, "
+                            f"{res['facet_cover_pct']:g}%), mean slope {res['mean_facet_slope_deg']:g} deg",
+                            f"recommended blur: {res['recommended_blur_px']:g} px",
+                            *(f"note: {n}" for n in res["notes"]),
+                        ]
+                    )
                 return make_mask(source, mode, low, high, feather, invert, name, detail, width_m, relief_m)
             if action == "crop":
                 made = im.crop(need(image_path, "image_path", action), need(box, "box", action), name)
