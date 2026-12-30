@@ -426,15 +426,11 @@ def inspect_macro(path: str) -> str:
     source = Path(path.strip().strip('"'))
     if not source.is_file() or not source.name.lower().endswith((".macro", macros.SUFFIX)):
         raise GaeaError("file_not_found", "Pass a .macro or .graph.json path")
-    info = _macro_info(source)
-    if info["kind"] == "native":
-        folder = _macro_dirs(get_config())[1]
-        installed = {
-            row.get("id") for item in folder.glob("*.macro") if not (row := _macro_info(item)).get("note")
-        }
-        info["missing_dependencies"] = [d for d in info.get("dependencies", []) if d not in installed]
-        info["in_gaea_folder"] = source.resolve().parent == folder.resolve()
-    return to_json(info)
+    if source.name.lower().endswith(".macro"):
+        from ..core.native_macro import validate_native_macro
+
+        return to_json(validate_native_macro(source, get_config()))
+    return to_json(_macro_info(source))
 
 
 def list_macros(detail: bool) -> str:

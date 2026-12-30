@@ -27,7 +27,7 @@ from mcp.server.mcpserver import Image, MCPServer
 from pydantic import Field
 
 from ..config import Config, get_config
-from ..core import blender, geocam, imaging, render3d
+from ..core import blender, geocam, imaging, render3d, similarity
 from ..core import feedback as fb
 from ..core import scale as sc
 from ..core.errors import GaeaError
@@ -42,7 +42,7 @@ from .common import failed, need, reply, require_gaea, size_lines, to_json
 log = logging.getLogger("gaea_mcp.tools.preview")
 
 PreviewAction = Literal["image", "stats", "render3d", "overlay", "sheet", "compare"]
-PreviewMode = Literal["auto", "hillshade", "gray", "color"]
+PreviewMode = Literal["auto", "hillshade", "gray", "color", "similarity"]
 SIZES = {"render3d": 768, "overlay": 768, "sheet": 1024, "compare": 1200}  # image: the config's size
 MAX_OTHERS = 7
 INPUT = "input"  # compare: the height map the terrain imports
@@ -502,6 +502,7 @@ def _compare(
     sun: render3d.Sun,
     width_m: float | None,
     relief_m: float | None,
+    mode: str = "auto",
 ) -> Any:
     def is_path(text: str) -> bool:
         return Path(text.strip().strip('"')).is_absolute()
@@ -518,6 +519,69 @@ def _compare(
         path = found.chosen or found.find(wanted)
         layers.append(_layer(found, path, width_m, relief_m))
         found.cache.clear()
+    if mode == "similarity":
+        if any(layer.kind != "height" for layer in layers):
+            raise GaeaError(
+                "similarity_requires_height",
+                "similarity compare requires height maps",
+                "pass output=<a height output>",
+            )
+        ref_layer, cand_layers = layers[0], layers[1:]
+
+        def _display_label(layer: fb.Layer) -> str:
+            same = sum(other.source == layer.source for other in layers) > 1
+            if layer.path is not None and same:
+                return layer.path.name
+            return layer.source
+
+        ref_label = _display_label(ref_layer)
+        cand_labels = [_display_label(c) for c in cand_layers]
+        ranked = similarity.rank_candidates(
+            (ref_label, ref_layer.gray, ref_layer.scale),
+            [(lbl, c.gray, c.scale) for lbl, c in zip(cand_labels, cand_layers, strict=True)],
+        )
+        if detail:
+            return to_json(
+                {
+                    "reference": str(ref_layer.path),
+                    "label": ref_label,
+                    "scale": {"width_m": ref_layer.scale.width_m, "relief_m": ref_layer.scale.relief_m},
+                    "rankings": [
+                        {
+                            "rank": r["rank"],
+                            "file": str(cand_layers[r["index"]].path),
+                            "label": r["label"],
+                            "score": r["score"],
+                            "components": r["components"],
+                            "same_scale": r["same_scale"],
+                            "same_resolution": r["same_resolution"],
+                            "warnings": r["warnings"],
+                        }
+                        for r in ranked
+                    ],
+                }
+            )
+        ordered = [ref_layer, *(cand_layers[r["index"]] for r in ranked)]
+        picture = (
+            fb.compare(ordered[0], ordered[1], size)[0]
+            if len(ordered) == 2
+            else fb.contact(ordered, size, True, camera, sun)
+        )
+        text = [f"similarity to {ref_label} ({len(ranked)} candidate(s), ranked best first):"]
+        for r in ranked:
+            c = r["components"]
+            line = (
+                f"#{r['rank']} {r['label']}: score {r['score']:.3f} "
+                f"(elev {c['elevation']:.2f}, slope {c['slope']:.2f}, rough {c['roughness']:.2f}, "
+                f"spec {c['spectrum']:.2f}, orient {c['orientation']:.2f}, pol {c['polarity']:.2f})"
+            )
+            text.append(line)
+            for w in r["warnings"]:
+                text.append(f"warning ({r['label']}): {w}")
+        lines, image = _keep(
+            cfg, f"{build.name}__similarity_{ref_layer.name}", picture, max(picture.shape[:2]), png
+        )
+        return [reply([*text, *lines, *size_lines(cfg)]), image]
     if len(layers) == 2:
         a, b = layers
         picture, numbers = fb.compare(a, b, size)
@@ -656,12 +720,18 @@ def make_preview(
     if action == "stats":
         return _stats(build, output, detail, width_m, relief_m)
     if action == "image":
+        if mode == "similarity":
+            raise GaeaError(
+                "bad_mode",
+                "mode='similarity' is only for preview compare",
+                "use auto, hillshade, gray or color for preview image",
+            )
         return _image(cfg, build, output, size, png, mode, width_m, relief_m)
     size = size or SIZES[action]
     if action == "compare":
         solid = mode == "auto"
         return _compare(
-            cfg, build, others or [], output, size, png, detail, solid, camera, light, width_m, relief_m
+            cfg, build, others or [], output, size, png, detail, solid, camera, light, width_m, relief_m, mode
         )
     if action == "overlay" and output and build.kind(build.find(output)) == "color":
         return _overlay(cfg, build, _layer(build, build.find(output)), masks, size, png)
@@ -700,7 +770,9 @@ def register(mcp: MCPServer) -> None:
         png: Annotated[bool, Field(description="PNG instead of JPEG")] = False,
         mode: Annotated[
             PreviewMode,
-            Field(description="image: auto | hillshade | gray | color; compare 3+: hillshade = no 3D"),
+            Field(
+                description="image: auto | hillshade | gray | color; compare: auto | hillshade | similarity"
+            ),
         ] = "auto",
         detail: Annotated[bool, Field(description="stats, compare: JSON numbers, no picture")] = False,
         masks: Annotated[
