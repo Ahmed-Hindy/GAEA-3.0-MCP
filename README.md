@@ -334,6 +334,7 @@ is not used, and every picture comes with its numbers.
 | `preview compare job=<before> others=["<after>"]` | both, their difference in metres, moved volume |
 | `preview compare job=… others=["input"]` | how far the build moved from the DEM it imports |
 | `preview compare job=… others=["…","…"]` | 3 to 8 builds side by side, for a sweep or variations |
+| `preview compare job=… others=["…","…"] mode="similarity"` | rank candidates by morphological similarity (elevation, slope, roughness, spectrum, orientation, polarity) |
 | `preview stats job=… output=all` | one line per output, with warnings |
 
 Positions are fractions of the picture from its top-left corner, bearings are degrees from its top edge.
