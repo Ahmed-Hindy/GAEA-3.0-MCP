@@ -19,7 +19,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from ..config import Config, get_config
-from ..core import blender, formats, houdini, views
+from ..core import blender, formats, houdini, lookdev, views
 from ..core import features as ft
 from ..core import graph as g
 from ..core import housekeeping as hk
@@ -39,6 +39,7 @@ ExportsAction = Literal[
     "apply_preset",
     "to_blender",
     "to_houdini",
+    "lookdev",
 ]
 Preset = Literal["unreal", "unity", "blender", "houdini"]
 Intent = Literal["Heightfield", "Mask", "Color"]
@@ -429,6 +430,54 @@ def to_blender(
     )
 
 
+def to_lookdev(
+    file: str,
+    save_to: str | None = None,
+    name: str | None = None,
+    lighting: str = "golden_grazing",
+    samples: int = 16,
+    lookdev_params: dict[str, Any] | None = None,
+    houdini_version: str | None = None,
+    detail: bool = False,
+) -> str:
+    """Render a locked 2x2 Solaris Karma XPU lookdev contact sheet from a USD or build folder."""
+    cfg = get_config()
+    text = file.strip().strip('"')
+    candidate = Path(text)
+    if candidate.is_absolute() and candidate.suffix.lower() in (".usd", ".usda", ".usdc"):
+        source = candidate
+        label = clean_name(name or source.stem)
+        if save_to:
+            out_dir = target_dir(save_to, cfg) / f"{label}_lookdev"
+        else:
+            out_dir = source.parent
+    else:
+        source = _build_of(file, cfg)
+        label = clean_name(name or source.name)
+        out_dir = target_dir(save_to, cfg) / f"{label}_lookdev"
+    check_write_folder(out_dir, cfg)
+    made = lookdev.render_lookdev(
+        source,
+        output_dir=out_dir,
+        name=label,
+        lighting=lighting,
+        samples=samples,
+        lookdev_params=lookdev_params,
+        houdini_version=houdini_version,
+        cfg=cfg,
+    )
+    if detail:
+        return to_json(made)
+    return reply(
+        [
+            f"lookdev sheet: {made['sheet']}",
+            f"rig: {made['rig_usda']} ({'cached' if made['rig_cached'] else 'rebuilt'})",
+            f"overrides: {made['overrides_usda']}",
+            f"render: {made['renderer']} {made['samples']} spp, {made['lighting']}, {made['render_s']}s",
+        ]
+    )
+
+
 def edit_exports(
     action: str,
     file: str,
@@ -490,7 +539,7 @@ def register(mcp: MCPServer) -> None:
             ExportsAction,
             Field(
                 description="list | mark_node | mark_port | add_export_node | apply_preset"
-                " | to_blender | to_houdini"
+                " | to_blender | to_houdini | lookdev"
             ),
         ],
         file: Annotated[
@@ -573,9 +622,22 @@ def register(mcp: MCPServer) -> None:
         houdini_version: Annotated[
             str | None, Field(max_length=20, description="to_houdini: e.g. '21.0' to target Houdini 21.0")
         ] = None,
+        lighting: Annotated[
+            Literal["golden_grazing", "neutral_overcast"],
+            Field(description="lookdev: Solaris lighting rig variant"),
+        ] = "golden_grazing",
+        samples: Annotated[
+            int, Field(ge=4, le=256, description="lookdev: Karma XPU pixel samples")
+        ] = 16,
+        lookdev_params: Annotated[
+            dict[str, Any] | None,
+            Field(
+                description="lookdev: MaterialX overrides (cliff_tint, strata_strength, flow_darkening …)"
+            ),
+        ] = None,
         detail: Annotated[bool, Field(description="JSON result")] = False,
     ) -> str:
-        """What a build writes: list, mark nodes or ports, Export nodes, presets, Blender/Houdini scenes."""
+        """What a build writes: list, mark nodes/ports, Export nodes, presets, Blender/Houdini/lookdev."""
         if action == "to_blender":
             return guard(
                 "exports", action, lambda: to_blender(file, save_to, name, river, sun, vertices, detail)
@@ -586,6 +648,14 @@ def register(mcp: MCPServer) -> None:
                 action,
                 lambda: to_houdini(
                     file, save_to, name, usd, mesh_lod, tiles_x, tiles_y, copy_maps, houdini_version, detail
+                ),
+            )
+        if action == "lookdev":
+            return guard(
+                "exports",
+                action,
+                lambda: to_lookdev(
+                    file, save_to, name, lighting, samples, lookdev_params, houdini_version, detail
                 ),
             )
         return guard(

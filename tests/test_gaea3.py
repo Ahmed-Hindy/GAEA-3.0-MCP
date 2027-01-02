@@ -1975,3 +1975,73 @@ def test_houdini_export_review_fixes(tmp_path: Path, g3_cfg, monkeypatch) -> Non
     verify_override["usd"]["bound_prims"] = 2
     res_unbound = houdini.make_scene(bdir, out_folder, "canyon", copy_maps=False, cfg=g3_cfg)
     assert res_unbound["checks"]["usd_materials_bound"] is False
+
+
+def test_lookdev_review_fixes(tmp_path: Path, g3_cfg, monkeypatch) -> None:
+    from gaea_mcp.core import lookdev
+    from gaea_mcp.core.errors import GaeaError
+    from gaea_mcp.tools.exports import to_lookdev
+
+    # 1. Unknown lookdev param names are rejected instead of silently ignored
+    out_usda = tmp_path / "lookdev_overrides.usda"
+    with pytest.raises(GaeaError) as exc_unk:
+        lookdev.write_overrides_usda_fast(
+            out_usda,
+            ["/World/Looks/canyon_mtl"],
+            {"cliff_tnt": [1.0, 0.5, 0.2]},  # typo
+        )
+    assert exc_unk.value.code == "unknown_lookdev_param"
+
+    # Valid params write clean USDA
+    lookdev.write_overrides_usda_fast(
+        out_usda,
+        ["/World/Looks/canyon_mtl"],
+        {"cliff_tint": [1.0, 0.8, 0.6], "strata_strength": 0.4},
+    )
+    text = out_usda.read_text(encoding="utf-8")
+    assert "cliff_tint" in text and "strata_strength" in text
+
+    # 2. to_lookdev enforces check_write_folder (refuses writing outside data folder without consent)
+    outside_dir = tmp_path.parent / f"outside_lookdev_{tmp_path.name}"
+    outside_dir.mkdir(exist_ok=True)
+    outside_usd = outside_dir / "canyon.usdc"
+    outside_usd.write_bytes(b"usdc")
+    try:
+        with pytest.raises(GaeaError) as exc_perm:
+            to_lookdev(str(outside_usd))
+        assert exc_perm.value.code == "confirm_required"
+
+        # 3. to_lookdev cleans name via clean_name and uses target_dir for save_to
+        seen: dict[str, str] = {}
+
+        def fake_render(source, output_dir=None, name=None, **_kw):
+            seen["output_dir"] = str(output_dir)
+            seen["name"] = str(name)
+            return {
+                "sheet": str(Path(output_dir) / "sheet.png"),
+                "rig_usda": str(Path(output_dir) / "rig.usda"),
+                "rig_cached": True,
+                "overrides_usda": str(Path(output_dir) / "ov.usda"),
+                "renderer": "XPU",
+                "samples": 16,
+                "lighting": "golden_grazing",
+                "render_s": 0.1,
+            }
+
+        monkeypatch.setattr(lookdev, "render_lookdev", fake_render)
+        from gaea_mcp.config import get_config
+
+        inside_usd = get_config().sandbox_dir / "canyon.usdc"
+        inside_usd.parent.mkdir(parents=True, exist_ok=True)
+        inside_usd.write_bytes(b"usdc")
+        with pytest.raises(GaeaError) as exc_bad:
+            to_lookdev(str(inside_usd), name="../bad name!!")
+        assert exc_bad.value.code == "bad_name"
+        to_lookdev(str(inside_usd), name="canyon_v003")
+        assert seen["name"] == "canyon"
+    finally:
+        outside_usd.unlink(missing_ok=True)
+        try:
+            outside_dir.rmdir()
+        except OSError:
+            pass
