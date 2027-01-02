@@ -1975,3 +1975,180 @@ def test_houdini_export_review_fixes(tmp_path: Path, g3_cfg, monkeypatch) -> Non
     verify_override["usd"]["bound_prims"] = 2
     res_unbound = houdini.make_scene(bdir, out_folder, "canyon", copy_maps=False, cfg=g3_cfg)
     assert res_unbound["checks"]["usd_materials_bound"] is False
+
+
+def test_unreal_landscape_export_and_review_fixes(tmp_path: Path, g3_cfg) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from gaea_mcp.core import unreal
+    from gaea_mcp.core.errors import GaeaError
+
+    bdir = tmp_path / "ue_tiled_build"
+    bdir.mkdir()
+    (bdir / "build_manifest.json").write_text(
+        json.dumps({"scale": {"width_m": 4000, "relief_m": 2500}}),
+        encoding="utf-8",
+    )
+    # Minimal .build.terrain where SlopeMask is a Slope node whose primary port defaults to height
+    (bdir / ".build.terrain").write_text(
+        json.dumps(
+            {
+                "Assets": {
+                    "$values": [
+                        {
+                            "Terrain": {
+                                "Nodes": {
+                                    "101": {
+                                        "Id": 101,
+                                        "Name": "SlopeMask",
+                                        "$type": "QuadSpinner.Gaea.Nodes.Slope, Gaea.Nodes",
+                                        "Ports": {
+                                            "$values": [
+                                                {
+                                                    "Name": "Out",
+                                                    "Type": "PrimaryOut",
+                                                    "IsExporting": True,
+                                                }
+                                            ]
+                                        },
+                                        "SaveDefinition": {
+                                            "Filename": "SlopeMask",
+                                            "Format": "PNG8",
+                                            "IsEnabled": True,
+                                        },
+                                    }
+                                }
+                            },
+                            "BuildDefinition": {"Sizing": {"Resolution": 256}},
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 2x2 sloped height tiles + SlopeMask + SatMap color
+    yy, xx = np.meshgrid(np.linspace(0, 1, 128), np.linspace(0, 1, 128), indexing="ij")
+    for ty in range(2):
+        for tx in range(2):
+            h_tile = np.clip((xx + tx) * 0.35 + (yy + ty) * 0.15, 0.0, 1.0)
+            Image.fromarray(np.round(h_tile * 65535.0).astype(np.uint16)).save(
+                bdir / f"Height_Out_y{ty}_x{tx}.png"
+            )
+            slope_tile = np.full((128, 128), 180, dtype=np.uint8)
+            Image.fromarray(slope_tile, mode="L").save(bdir / f"SlopeMask_y{ty}_x{tx}.png")
+            color_tile = np.zeros((128, 128, 3), dtype=np.uint8)
+            color_tile[:, :, 0] = 190
+            color_tile[:, :, 1] = 120
+            color_tile[:, :, 2] = 80
+            Image.fromarray(color_tile, mode="RGB").save(bdir / f"SatMap_Out_y{ty}_x{tx}.png")
+
+    # 1. Tiled export uses shared vertex grid -> 0.0 m border seam, SlopeMask packed, notes present
+    tiled_dir = tmp_path / "ue_tiled_out"
+    res_tiled = unreal.export_unreal(bdir, tiled_dir, "canyon", ue_size=127, ue_tiled=True, cfg=g3_cfg)
+    assert all(res_tiled["checks"].values()), res_tiled["checks"]
+    assert res_tiled["seam_median_m"] == 0.0
+    assert res_tiled["seam_max_m"] == 0.0
+    assert res_tiled["checks"]["seam_max_under_10cm"] is True
+    assert "slopemask" in res_tiled["tiles"][0]["masks"]["weightmaps"]
+    assert any("SatMap" in n or "Color map" in n for n in res_tiled["notes"])
+
+    # 2. Re-exporting 1 tile to the same folder removes the 3 stale tiles
+    assert (tiled_dir / "canyon_x1_y1.r16").is_file()
+    res_one = unreal.export_unreal(
+        bdir, tiled_dir, "canyon", ue_size=127, tiles_x=[0], tiles_y=[0], ue_tiled=True, cfg=g3_cfg
+    )
+    assert res_one["exported_tiles"] == 1
+    assert (tiled_dir / "canyon_x0_y0.r16").is_file()
+    assert not (tiled_dir / "canyon_x1_y1.r16").exists()
+    assert not (tiled_dir / "canyon_x1_y0.r16").exists()
+    assert not (tiled_dir / "canyon_x0_y1.r16").exists()
+
+    # 3. Single stitched Landscape with auto-clamped size emits resampling note
+    single_dir = tmp_path / "ue_single_out"
+    res_single = unreal.export_unreal(bdir, single_dir, "canyon", ue_size=None, ue_tiled=False, cfg=g3_cfg)
+    assert all(res_single["checks"].values()), res_single["checks"]
+    assert res_single["ue_size"] == 253
+    assert any(
+        "Resampled from 256 px to nearest valid UE5 Landscape size 253 px" in n
+        for n in res_single["notes"]
+    )
+    assert "slopemask" in res_single["masks"]["weightmaps"]
+
+    # 4. Non-square stitched subset rejected
+    with pytest.raises(GaeaError) as exc_ns:
+        unreal.export_unreal(bdir, tmp_path / "ue_bad", "canyon", tiles_x=[0], tiles_y=[0, 1], ue_tiled=False)
+    assert exc_ns.value.code == "non_square_tiles"
+
+
+def test_horizon_skirt_and_review_fixes(tmp_path: Path, g3_cfg) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from gaea_mcp.core import horizon
+
+    # 1. Auto mode: smooth continuation passes <5 m seam and keeps hero border un-depressed
+    hero = np.full((64, 64), 0.28, dtype=np.float32)  # 700 m on 2500 m relief
+    out_auto = horizon.prepare_horizon(
+        hero,
+        (-2500.0, 2500.0, -2500.0, 2500.0),
+        relief_m=2500.0,
+        base_altitude_m=0.0,
+        out_folder=tmp_path / "auto",
+        name="hero",
+        horizon_source="auto",
+        horizon_res=256,
+    )
+    assert out_auto["seam_under_5m"] is True
+    assert out_auto["seam_median_m"] < 2.0
+    # Verify interior depression is inset (center is depressed, hero border is not dropped by 50 m)
+    with Image.open(out_auto["height_file"]) as img:
+        arr01 = np.asarray(img, dtype=np.float32) / 65535.0
+    recon_m = arr01 * out_auto["relief_m"] + out_auto["base_altitude_m"]
+    center_m = float(recon_m[128, 128])
+    # Hero border sits at 1/3 and 2/3 of the 3x-wide grid (~index 85 and 170)
+    border_m = float(recon_m[85, 128])
+    assert abs(border_m - 700.0) < 3.0
+    assert center_m < 700.0 - 20.0
+
+    # 2. All-white external image (~1800 m raw mismatch) MUST fail seam_under_5m
+    white_path = tmp_path / "all_white.png"
+    Image.fromarray(np.full((64, 64), 65535, dtype=np.uint16)).save(white_path)
+    out_bad = horizon.prepare_horizon(
+        hero,
+        (-2500.0, 2500.0, -2500.0, 2500.0),
+        relief_m=2500.0,
+        base_altitude_m=0.0,
+        out_folder=tmp_path / "white",
+        name="hero",
+        horizon_source=str(white_path),
+        horizon_res=256,
+    )
+    assert out_bad["raw_seam_median_m"] > 1500.0
+    assert out_bad["seam_under_5m"] is False
+
+    # 3. External DEM in raw metres (float32 TIFF) is NOT clipped to a flat plateau
+    dem_path = tmp_path / "dem_metres.tif"
+    yy, xx = np.meshgrid(np.linspace(0, 1, 64), np.linspace(0, 1, 64), indexing="ij")
+    dem_m = (600.0 + 400.0 * xx + 200.0 * yy).astype(np.float32)
+    Image.fromarray(dem_m, mode="F").save(dem_path)
+    out_dem = horizon.prepare_horizon(
+        hero,
+        (-2500.0, 2500.0, -2500.0, 2500.0),
+        relief_m=2500.0,
+        base_altitude_m=0.0,
+        out_folder=tmp_path / "dem",
+        name="hero",
+        horizon_source=str(dem_path),
+        horizon_res=256,
+    )
+    assert out_dem["external_units"] == "metres"
+    assert any("metres" in n for n in out_dem["notes"])
+    with Image.open(out_dem["height_file"]) as img:
+        dem_arr01 = np.asarray(img, dtype=np.float32) / 65535.0
+    dem_out_m = dem_arr01 * out_dem["relief_m"] + out_dem["base_altitude_m"]
+    # Outer pixels should reflect the 600..1200 m DEM gradient, not a flat 2500 m plateau
+    assert float(dem_out_m[0, :].max()) < 1500.0
+    assert float(dem_out_m[0, :].std()) > 20.0

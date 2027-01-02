@@ -275,6 +275,54 @@ def build_scene(spec: dict[str, Any]) -> dict[str, Any]:
     out_hf = geo.createNode("null", "OUT_HEIGHTFIELD")
     out_hf.setInput(0, merge_hf)
 
+    horizon_spec = spec.get("horizon")
+    if horizon_spec:
+        hf_hor = geo.createNode("heightfield_file", "hf_horizon")
+        hf_hor.parm("filename").set(horizon_spec["height_file"])
+        hf_hor.parm("layer").set("height")
+        hf_hor.parm("size").set(float(horizon_spec["size_m"]))
+        hf_hor.parm("heightscale").set(float(horizon_spec["relief_m"]))
+        hf_hor.parm("sampling").set(1)
+        hf_hor.parm("rotate").set(90.0)
+
+        xf_hor = geo.createNode("xform", "place_horizon")
+        xf_hor.setInput(0, hf_hor)
+        xf_hor.parm("tx").set(float(horizon_spec["center_x_m"]))
+        xf_hor.parm("tz").set(float(horizon_spec["center_z_m"]))
+        xf_hor.parm("ty").set(float(horizon_spec["base_altitude_m"]) - base_m)
+
+        hor_res = float(horizon_spec["resolution"])
+        hor_lod = min(1.0, max(0.25, 256.0 / max(1.0, hor_res)))
+        conv_hor = geo.createNode("convertheightfield", "mesh_horizon")
+        conv_hor.setInput(0, xf_hor)
+        conv_hor.parm("lod").set(hor_lod)
+
+        bx0, bx1, bz0, bz1 = (float(v) for v in horizon_spec["hero_bounds_m"])
+        hor_verts = max(16.0, hor_res * hor_lod)
+        hor_cell_m = float(horizon_spec["size_m"]) / max(1.0, hor_verts - 1.0)
+        # Inset cut box inward by ~1.5 horizon cells so depressed skirt quads tuck under the hero border.
+        inset_m = min(hor_cell_m * 1.5, min(bx1 - bx0, bz1 - bz0) * 0.25)
+        cx0, cx1 = bx0 + inset_m, bx1 - inset_m
+        cz0, cz1 = bz0 + inset_m, bz1 - inset_m
+        cut_hor = geo.createNode("attribwrangle", "cut_horizon_interior")
+        cut_hor.setInput(0, conv_hor)
+        cut_hor.parm("class").set("primitive")
+        cut_hor.parm("snippet").set(
+            f"if (@P.x > ({cx0!r}) && @P.x < ({cx1!r}) && @P.z > ({cz0!r}) && @P.z < ({cz1!r})) "
+            "{ removeprim(0, @primnum, 1); }"
+        )
+
+        hor_mtl = _build_material(matnet, f"{name}_horizon", None)
+        mat_hor = geo.createNode("material", "mat_horizon")
+        mat_hor.setInput(0, cut_hor)
+        mat_hor.parm("shop_materialpath1").set(hor_mtl.path())
+
+        name_hor = geo.createNode("attribwrangle", "name_horizon")
+        name_hor.setInput(0, mat_hor)
+        name_hor.parm("class").set("primitive")
+        name_hor.parm("snippet").set('s@name = "horizon_skirt";')
+        merge_mesh.setNextInput(name_hor)
+
     xf_alt = geo.createNode("xform", "apply_base_altitude")
     xf_alt.setInput(0, merge_mesh)
     xf_alt.parm("ty").set(base_m)
@@ -309,7 +357,8 @@ def build_scene(spec: dict[str, Any]) -> dict[str, Any]:
         ml = stage.createNode("materiallibrary", "terrain_materials")
         ml.setInput(0, cfg_layer)
         ml.parm("matpathprefix").set("/World/Looks/")
-        ml.parm("materials").set(len(tiles))
+        mat_total = len(tiles) + (1 if horizon_spec else 0)
+        ml.parm("materials").set(mat_total)
         for idx, entry in enumerate(tiles, start=1):
             tag = f"y{int(entry['y'])}_x{int(entry['x'])}"
             mat_name = f"{name}_{tag}_mtl"
@@ -319,6 +368,14 @@ def build_scene(spec: dict[str, Any]) -> dict[str, Any]:
             ml.parm(f"matpath{idx}").set(f"/World/Looks/{mat_name}")
             ml.parm(f"assign{idx}").set(1)
             ml.parm(f"geopath{idx}").set(f"/World/Terrain/tile_{tag}")
+        if horizon_spec:
+            h_idx = len(tiles) + 1
+            h_mat = f"{name}_horizon_mtl"
+            _build_solaris_mtlx(ml, h_mat, None, set())
+            ml.parm(f"matnode{h_idx}").set(h_mat)
+            ml.parm(f"matpath{h_idx}").set(f"/World/Looks/{h_mat}")
+            ml.parm(f"assign{h_idx}").set(1)
+            ml.parm(f"geopath{h_idx}").set("/World/Terrain/horizon_skirt")
 
         rop = stage.createNode("usd_rop", "export_terrain_usd")
         rop.setInput(0, ml)
@@ -405,6 +462,7 @@ def verify_scene(spec: dict[str, Any]) -> dict[str, Any]:
             "materials": material_count,
             "geom_prims": geom_prims,
             "bound_prims": bound_prims,
+            "has_horizon": bool(st.GetPrimAtPath("/World/Terrain/horizon_skirt").IsValid()),
             "bytes": Path(usd_path).stat().st_size,
         }
 
