@@ -1866,3 +1866,112 @@ def test_tiled_previews_review_regressions(tmp_path: Path, g3_cfg) -> None:
     assert "Erosion" in erosion_only["file"]
     assert "Mountain" in mountain_only["file"]
     assert mountain_only["mean"] > erosion_only["mean"]
+
+
+def test_houdini_export_review_fixes(tmp_path: Path, g3_cfg, monkeypatch) -> None:
+    from typing import Any
+
+    import numpy as np
+    from PIL import Image
+
+    from gaea_mcp.core import houdini
+
+    bdir = tmp_path / "houdini_build_001"
+    (bdir / "Height").mkdir(parents=True)
+    (bdir / "FlowMask").mkdir(parents=True)
+    (bdir / "build_manifest.json").write_text(
+        json.dumps({"scale": {"width_m": 4000, "relief_m": 1000}}),
+        encoding="utf-8",
+    )
+    ramp = np.linspace(0, 50000, 32, dtype=np.uint16)
+    height_img = np.tile(ramp, (32, 1))
+    mask_img = np.full((32, 32), 20000, dtype=np.uint16)
+    # Same basename in two NodeSubFolder dirs -> must not collide when copy_maps=True
+    for ty in range(2):
+        for tx in range(2):
+            Image.fromarray(height_img).save(bdir / "Height" / f"Out_y{ty}_x{tx}.png")
+            Image.fromarray(mask_img).save(bdir / "FlowMask" / f"Out_y{ty}_x{tx}.png")
+
+    fake_hython = tmp_path / "hython.exe"
+    fake_hython.write_text("", encoding="utf-8")
+    monkeypatch.setattr(houdini, "find_hython", lambda *a, **k: fake_hython)
+
+    verify_override: dict[str, Any] = {
+        "layers": ["height", "flowmask"],
+        "hf_span_x_m": 4000.0,
+        "hf_span_z_m": 4000.0,
+        "mesh": {
+            "x_min_m": -2000.0,
+            "x_max_m": 2000.0,
+            "y_min_m": 0.0,
+            "y_max_m": 760.0,
+            "z_min_m": -2000.0,
+            "z_max_m": 2000.0,
+            "span_x_m": 4000.0,
+            "span_y_m": 760.0,
+            "span_z_m": 4000.0,
+            "points": 1024,
+            "prims": 961,
+        },
+        "usd": {
+            "span_x_m": 4000.0,
+            "span_y_m": 760.0,
+            "span_z_m": 4000.0,
+            "y_min_m": 0.0,
+            "y_max_m": 760.0,
+            "meters_per_unit": 1.0,
+            "up_axis": "Y",
+            "materials": 4,
+            "geom_prims": 4,
+            "bound_prims": 4,
+            "bytes": 4096,
+        },
+    }
+    seen_specs: list[dict[str, Any]] = []
+
+    def fake_run(_hython: Path, mode: str, spec_path: Path, _out_path: Path) -> dict[str, Any]:
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        if mode == "build":
+            seen_specs.append(spec)
+            out_dir = Path(spec["output_dir"])
+            hip = out_dir / f"{spec['name']}.hiplc"
+            usd = out_dir / f"{spec['name']}.usdc"
+            hip.write_text("hip", encoding="utf-8")
+            usd.write_text("usd", encoding="utf-8")
+            return {
+                "hip_file": str(hip),
+                "usd_file": str(usd),
+                "houdini_version": "21.0.0",
+                "license": "Indie",
+            }
+        return verify_override
+
+    monkeypatch.setattr(houdini, "_run_hython", fake_run)
+
+    out_folder = tmp_path / "scene_out"
+    res = houdini.make_scene(bdir, out_folder, "canyon", copy_maps=True, cfg=g3_cfg)
+    assert all(res["checks"].values()), res["checks"]
+    # Both Height/Out_y0_x0.png and FlowMask/Out_y0_x0.png exist separately under maps/
+    assert (out_folder / "maps" / "Height" / "Out_y0_x0.png").is_file()
+    assert (out_folder / "maps" / "FlowMask" / "Out_y0_x0.png").is_file()
+    first_bytes = (out_folder / "maps" / "Height" / "Out_y0_x0.png").read_bytes()
+
+    # Overwrite source tile with new relief and re-export -> copy_maps must refresh stale maps
+    updated_img = np.tile(np.linspace(0, 60000, 32, dtype=np.uint16), (32, 1))
+    Image.fromarray(updated_img).save(bdir / "Height" / "Out_y0_x0.png")
+    houdini.make_scene(bdir, out_folder, "canyon", copy_maps=True, cfg=g3_cfg)
+    second_bytes = (out_folder / "maps" / "Height" / "Out_y0_x0.png").read_bytes()
+    assert second_bytes != first_bytes
+    assert second_bytes == (bdir / "Height" / "Out_y0_x0.png").read_bytes()
+
+    # Flat 0 m Houdini mesh must FAIL relief_within_scale_m when source terrain has relief
+    verify_override["mesh"]["span_y_m"] = 0.0
+    verify_override["mesh"]["y_max_m"] = 0.0
+    res_flat = houdini.make_scene(bdir, out_folder, "canyon", copy_maps=False, cfg=g3_cfg)
+    assert res_flat["checks"]["relief_within_scale_m"] is False
+
+    # Unbound USD prims must FAIL usd_materials_bound even when /World/Looks has materials
+    verify_override["mesh"]["span_y_m"] = 760.0
+    verify_override["usd"]["bound_prims"] = 2
+    res_unbound = houdini.make_scene(bdir, out_folder, "canyon", copy_maps=False, cfg=g3_cfg)
+    assert res_unbound["checks"]["usd_materials_bound"] is False
